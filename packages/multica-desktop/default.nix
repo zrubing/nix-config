@@ -7,11 +7,11 @@
 
 let
   pname = "multica-desktop";
-  version = "0.11.1";
+  version = "0.13.0";
 
   src = fetchurl {
     url = "https://github.com/multica-ai/multica/releases/download/v${version}/multica-desktop-${version}-linux-x86_64.AppImage";
-    hash = "sha256-/9rr1AojgG8g1GuR0uu1gUJGIo1w0clB6rREqjznH7I=";
+    hash = "sha256-nO2//qvg1+jfxr9A0DiJkvXjMCHF3o41SRqRY9xzaWE=";
   };
 
   appimageContents = appimageTools.extractType2 {

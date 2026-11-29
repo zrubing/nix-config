@@ -25,7 +25,7 @@ let
   # 版本唯一来源：改版本时只改这一行 + 下面两个镜像的 imageDigest/sha256。
   # 三者必须指向同一份镜像，否则 pullImage 会因为 digest 与实际内容不符而构建失败
   # （失败比静默跑旧镜像好，这是刻意的）。
-  version = "0.11.1";
+  version = "0.13.0";
 
   # 镜像按 digest 固化并用 dockerTools 预取进 /nix/store：
   #   · 部署可复现 —— 同一份 nix 配置在任何时候 build 出同一批字节；
@@ -34,20 +34,20 @@ let
   # digest 来自 `docker buildx imagetools inspect`/registry HEAD，版本变化时同步改。
   backendImage = pkgs.dockerTools.pullImage {
     imageName = "ghcr.io/multica-ai/multica-backend";
-    imageDigest = "sha256:49db0b3d2b1a711fd92c440fd564c79d85a660f59b834bc6917382c86c1e32f7";
+    imageDigest = "sha256:ff3ce6c2356b4c938f9827a0753df212f36e38c9543dd83d3aabbadc4ee28c9f";
     finalImageName = "multica-backend";
     finalImageTag = version;
-    sha256 = "sha256-jTGO4z+IHetQEr3+kSRlHxCFIRmEccT369hqwot/nhk=";
+    sha256 = "sha256-wgZ+yO+uGHWmpo26/In5UJPMJk8bydrb9BkBDTPubVc=";
     os = "linux";
     arch = "amd64";
   };
 
   webImage = pkgs.dockerTools.pullImage {
     imageName = "ghcr.io/multica-ai/multica-web";
-    imageDigest = "sha256:037d3fada7cfc6150f7262d874346910cf12a7226549480539977da599593e92";
+    imageDigest = "sha256:99ad104c2139da15568d071bea2e5807dbcdb7241613704a558f9daad8182af5";
     finalImageName = "multica-web";
     finalImageTag = version;
-    sha256 = "sha256-BsVNWZRWJDka6RSmZOD5GB2rcbxgUX12tEPV+i0QaBA=";
+    sha256 = "sha256-J6ch+GgLooxXmYpEsWu6Ow5O2nAaoyMJqpT+by+L0rU=";
     os = "linux";
     arch = "amd64";
   };

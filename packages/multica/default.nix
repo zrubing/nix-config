@@ -6,24 +6,24 @@
 }:
 
 let
-  version = "0.11.1";
+  version = "0.13.0";
 
   binaries = {
     x86_64-linux = {
       artifact = "multica-cli-${version}-linux-amd64.tar.gz";
-      hash = "sha256-5Z/Q25O7GEzFNJ/2DQ2YL40s5GNVJpvsh56xLf5hwAM=";
+      hash = "sha256-grK5KJH0tRNE+s+p+RfwZ6kmRTMVxruH0fAilGNfxOw=";
     };
     aarch64-linux = {
       artifact = "multica-cli-${version}-linux-arm64.tar.gz";
-      hash = "sha256-ANM0w/gpteYHBh5tIZ0yoUxeuMxGqbUBidrOr/wURgc=";
+      hash = "sha256-HxiphvYS9CkUAJFLJDUdUvPYUC5ksDOB23T7tERJMBI=";
     };
     x86_64-darwin = {
       artifact = "multica-cli-${version}-darwin-amd64.tar.gz";
-      hash = "sha256-YC9kF9KHrw0pPSS3KBq5pa/HTGGlOE/PtDIS7rck7C8=";
+      hash = "sha256-keCWh1Hys3Bi9b72Jdc8KHVat4gJoFvJOrhETDiZpic=";
     };
     aarch64-darwin = {
       artifact = "multica-cli-${version}-darwin-arm64.tar.gz";
-      hash = "sha256-MpZaKLLZHxCxfYBoAe9lmGJYgdesX/z7QVPmcwnghZI=";
+      hash = "sha256-WJR7ZIHBk0pTmVnbHLGChhWe10zCF4ZNdUi7iPsnzPM=";
     };
   };
 

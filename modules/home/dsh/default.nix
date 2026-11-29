@@ -438,10 +438,24 @@ let
     ln -s ${multicaBridge}/bin/dsh-multica-bridge $out/bin/dsh
   '';
 
+  # `--stdio` 的代理：只改写 execute 帧的 cwd 与 resume_session_id，让 worktree
+  # 模式下每轮新建的工作树续同一个 DSH 会话。任务仍是每轮一个原生 dsh 进程
+  # （mat_ token、任务 cwd 都是进程级的），代理不连接常驻 host。设计见
+  # pkgs/dsh-multica-bridge/proxy.mjs。
+  multicaStdioProxy = pkgs.callPackage ../../../pkgs/dsh-multica-bridge/proxy.nix {
+    nodejs = pkgs.nodejs;
+    nativeDsh = dshPackage;
+    dshVersion = dshLocal.dshVersion;
+  };
+
   # multica 的 dsh runtime 入口，按子命令分流：
   #   --list-models → 桥。拿常驻 host 的模型表（原生 profile 的输出 113 KB，
   #                   超过 multica daemon 的 ~64 KiB 单帧上限；桥里已裁到 48 KiB）。
-  #   --probe / --stdio → 原生 dsh，每任务一个进程。只有这样才能拿到 task-scoped 的
+  #   --stdio       → stdio 代理。原样透传给**每任务一个**原生 dsh，只改写 execute
+  #                   帧的 cwd / resume_session_id：worktree 模式每轮新建工作树，
+  #                   目录一变 multica 就丢掉 prior session，代理把会话固定在一个
+  #                   每对话稳定的符号链接 cwd 上，续聊才成立。
+  #   --probe 等其余 → 原生 dsh。只有这样才能拿到 task-scoped 的
   #                   MULTICA_TOKEN(mat_) 与任务 cwd —— 桥把任务挂到常驻 host 上，
   #                   host 的 env 是启动时那份，agent 在任务里执行 multica CLI 会报
   #                   "requires MULTICA_TOKEN to be a task-scoped mat_ token"
@@ -459,6 +473,7 @@ let
     export DSH_PERMISSION_MODE="''${DSH_PERMISSION_MODE:-danger-full-access}"
     case " $* " in
       *" --list-models "*) exec ${multicaBridgeAsDsh}/bin/dsh "$@" ;;
+      *" --stdio "*) exec ${multicaStdioProxy}/bin/dsh-multica-stdio-proxy "$@" ;;
       *) exec ${lib.getExe dshPackage} "$@" ;;
     esac
   '';
@@ -1426,7 +1441,7 @@ in
       type = types.package;
       readOnly = true;
       internal = true;
-      description = "Drops-in `dsh` for multica: model list via the host bridge, tasks via the native per-task runtime.";
+      description = "Drops-in `dsh` for multica: model list via the host bridge, tasks via the stdio proxy (stable per-conversation cwd) over the native per-task runtime.";
     };
   };
 

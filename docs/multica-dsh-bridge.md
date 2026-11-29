@@ -115,5 +115,67 @@ journalctl --user -u multica-daemon -n 200 --no-pager | grep -E "version detecte
    执行 `multica` 命令会报 “agent execution context requires MULTICA_TOKEN to be a
    task-scoped mat_ token”。现在的分流 shim（`modules/home/dsh` 的
    `multicaRuntimeShim`）按子命令拆开：`--list-models` 仍走桥（host 模型表 + 48 KiB
-   裁剪），`--probe` / `--stdio` 走原生 dsh —— 每个任务一个进程，`mat_`、cwd 都是
-   任务级的。代价：任务不再出现在 dsh-web UI 里，首帧慢 5–6 秒。
+   裁剪），`--stdio` 走 stdio 代理（见下一节），其余（`--probe` / `--version`）走原生
+   dsh —— 每个任务一个进程，`mat_`、cwd 都是任务级的。代价：任务不再出现在 dsh-web
+   UI 里，首帧慢 5–6 秒。
+
+## worktree 模式下的续聊（stdio 代理）
+
+`local_directory` 的 `execution_mode: "worktree"` 每轮任务新建一棵工作树
+`<workspaces_root>/<scope>/<agent>-<hash>/worktree`。daemon 的续聊闸门
+（`gateResumeToReachableSession`）对 dsh 要求本次 workdir 与 `prior_work_dir`
+**是同一个目录**，所以这个模式下 `prior_session_id` 每轮都被清掉；DSH 自己的会话又按
+cwd 分目录存（`~/.dsh/sessions/<cwd slug>/<session>/`，header.cwd 不可改）。两者叠加
+就是「每轮新工作树 = 每轮新会话」，对话记忆清零。
+
+`--stdio` 因此不直连原生 dsh，而是过一个 JSONL 代理
+（[pkgs/dsh-multica-bridge/proxy.mjs](../pkgs/dsh-multica-bridge/proxy.mjs)），只改
+`execute` 帧的两个字段：
+
+1. `cwd` 换成每对话固定的符号链接
+   `~/.dsh/multica/conversations/<key>/worktree`，每轮重新指向当前工作树；
+2. `resume_session_id` 由代理按对话维护（`<key>/session.json`）：daemon 清掉的 id 在
+   这里补回来，daemon 给的、属于旧工作树的 id 则丢弃（DSH 会以 cwd 不符拒绝）；
+3. `key = sha256(仓库 common git dir, 分支名)`。worktree 模式下同一段对话（issue /
+   chat）共用一条分支（multica MUL-6881），分支名就是对话标识；
+4. 同一段对话的新一轮开始时，若 `owner.json` 里的 pid 还活着，先 SIGTERM 它——旧代理
+   会把 cancel 帧写给自己那个 dsh、收尾后退出。也就是「续聊可以抢占正在跑的 turn」。
+
+只改写 multica 自己造的托管工作树（`<envRoot>/worktree` 且 envRoot 里有 execenv 写的
+`.managed_env.json`）；in_place 仓库、chat 的托管 workdir 一律原样透传。代理只依赖
+协议 v1 的 `cwd` / `resume_session_id` 两个字段（0.8–0.13 未变），multica 升级不需要
+跟着改。
+
+验证：
+
+```bash
+# 同一段对话的连续两轮任务应当共用一个 session_id
+sudo -u postgres psql -d multica -P pager=off -c \
+  "select left(id::text,8) task, left(session_id,14) sess, left(work_dir,64) workdir
+   from agent_task_queue where issue_id='<issue-id>' order by created_at desc limit 5;"
+# 每对话一个符号链接，指向当前工作树；上一轮的树已删除时它是悬空的
+ls -l ~/.dsh/multica/conversations/*/worktree
+```
+
+## 工作区 MCP 库：dsh 任务里必须保持为空
+
+`--stdio` 走原生 runtime 时，`execute` 帧里的 `mcp_servers` 会被
+`@multica-ai/dsh-runtime` 的 setup 逐个初始化（`agentCtx.plugin(McpClient, …)`）。
+任何一个连不上，整轮任务直接失败，不是降级：
+
+```
+DSH_RUNTIME_ERROR: mcp-client(<name>): initial connection or tool synchronization
+failed: Version negotiation probe failed: fetch failed
+```
+
+2026-11-29 实际踩到：库里遗留 `catalog → http://127.0.0.1:9110/catalog`（那条
+mcp-auth-proxy 早已退役），升级 0.13.0 + dsh 0.2.2-rc.5 后每个 dsh 任务都在这里
+挂掉。dsh 的 MCP 应该由 profile 自己提供（token 在 `dsh.env`，不下发给服务端），
+所以这个库保持空：
+
+```bash
+multica workspace mcp list --output json   # 期望 []
+multica workspace mcp remove <server-id>   # 清掉遗留条目（同时解绑所有 agent）
+```
+
+
