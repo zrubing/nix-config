@@ -157,25 +157,56 @@ sudo -u postgres psql -d multica -P pager=off -c \
 ls -l ~/.dsh/multica/conversations/*/worktree
 ```
 
-## 工作区 MCP 库：dsh 任务里必须保持为空
+## MCP：归 profile 所有，multica 的工作区库保持空
 
-`--stdio` 走原生 runtime 时，`execute` 帧里的 `mcp_servers` 会被
-`@multica-ai/dsh-runtime` 的 setup 逐个初始化（`agentCtx.plugin(McpClient, …)`）。
-任何一个连不上，整轮任务直接失败，不是降级：
+### 实际生效的那条路
+
+multica 任务跑的是 `multica` profile，它的 bundle 清单里带 `dsh-mcp`
+（[pkgs/dsh-local](../pkgs/dsh-local/default.nix) 用
+[modules/home/mcp-servers/servers.nix](../modules/home/mcp-servers/servers.nix)
+的 dsh 视图渲染出 `cordis.patch.yml`）。这个 bundle 在**任务进程内**插入
+`mcp-catalog` 等 MCP client：
+
+- url 来自 `WORK_MCP_URL`，header 是 `Authorization: Bearer $WORK_MCP_TOKEN`；
+- 两个值都在 `~/.config/dsh.env`（sops 渲染），由 `multica-daemon.service` 的
+  `EnvironmentFile` 进进程环境，再被 `buildEnv` 原样传给每个任务的 dsh；
+- 条目条件启用：env 缺任一个就自动 disabled，不会拖垮 profile 启动。
+
+2026-11-29 实测：multica 任务里 `dsh-deepseek` 报「已注册 5 个上游子服务
+（agent-docs / ci / db / k8s / loki）、共 30 个 `mcp__catalog__*` 工具」。
+
+所以 task 要加一个 MCP，改的是 nix：`servers.nix` 的 `dsh` 视图 → `switch` →
+下一轮任务生效（`package.json` 与 bundle 软链由 `dsh-sync-profiles` 每次启动同步，
+任务的 dsh 进程天然拿到新清单）。
+
+### multica 的工作区库为什么必须空
+
+`execute` 帧里的 `mcp_servers` 是**另一条**独立的注入路径：runtime 会给每个条目
+再建一个 MCP client。这条路的条目存在 multica 服务端、不带 token（设计如此），
+`http://127.0.0.1:9110/catalog` 那种本地代理一旦退役，就变成一条谁都连不上的死链。
+
+2026-11-29 实际踩到：库里遗留上面那条，升级 0.13.0 + dsh 0.2.2-rc.5 后每个 dsh
+任务在 setup 阶段就挂：
 
 ```
-DSH_RUNTIME_ERROR: mcp-client(<name>): initial connection or tool synchronization
+DSH_RUNTIME_ERROR: mcp-client(catalog): initial connection or tool synchronization
 failed: Version negotiation probe failed: fetch failed
 ```
 
-2026-11-29 实际踩到：库里遗留 `catalog → http://127.0.0.1:9110/catalog`（那条
-mcp-auth-proxy 早已退役），升级 0.13.0 + dsh 0.2.2-rc.5 后每个 dsh 任务都在这里
-挂掉。dsh 的 MCP 应该由 profile 自己提供（token 在 `dsh.env`，不下发给服务端），
-所以这个库保持空：
+现在 runtime 侧已降级（`packages/dsh-multica-runtime` 的 patch）：单条 MCP 起不来
+只写一行 stderr 诊断并跳过，任务继续跑。但库仍应保持空 —— 这是**重复注入**，只会
+制造同名 server 与死链：
 
 ```bash
 multica workspace mcp list --output json   # 期望 []
 multica workspace mcp remove <server-id>   # 清掉遗留条目（同时解绑所有 agent）
 ```
 
+### 轮换 token 的坑
 
+`dsh.env` 内容变了（sops 重渲染）不会改 unit 文本，home-manager 不会重启
+`multica-daemon`；daemon 进程里还是旧 env，任务继续用旧 token。轮换后手动：
+
+```bash
+systemctl --user restart multica-daemon   # zen14 和 nova13 各一次
+```

@@ -121,6 +121,26 @@ async function createOrResumeAgent(" \
     const agentPreset = presets === undefined ? undefined : (await presets.resolve(undefined)).id" \
       --replace-fail '      meta: { cwd: active.command.cwd },' \
                      '      meta: agentPreset === undefined ? { cwd: active.command.cwd } : { cwd: active.command.cwd, agentPreset },'
+
+    # multica 下发的 mcp_servers 里任何一条连不上，都不该让整轮无人值守任务失败。
+    # DSH 的 mcp-client 在 setup 阶段抛错，multica 只会看到一条 DSH_RUNTIME_ERROR，
+    # 整轮 turn/评论全丢。2026-11-29 实测：工作区库遗留一条指向已退役本地代理的
+    # catalog 条目，让每个 dsh 任务在 setup 就挂掉；profile 自带的那条
+    # （dsh-mcp bundle，直连 mcp.example.net）反而是好的。降级成「跳过 + stderr
+    # 诊断」：任务继续跑，缺哪个 server 由 agent 自己报告。
+    # 注意：multica 的 DSH 任务本来就不该下发 mcp_servers —— MCP 归 profile 所有
+    # （见 docs/multica-dsh-bridge.md）。
+    substituteInPlace src/index.ts \
+      --replace-fail '    for (const server of active.command.mcp_servers) {
+      await agentCtx.plugin(McpClient, mcpConfig(server, active.command.cwd))
+    }' \
+        '    for (const server of active.command.mcp_servers) {
+      try {
+        await agentCtx.plugin(McpClient, mcpConfig(server, active.command.cwd))
+      } catch (error) {
+        process.stderr.write(`dsh-multica-runtime: mcp server "''${server.name}" failed to start: ''${error instanceof Error ? error.message : String(error)}\n`)
+      }
+    }'
   '';
 
   buildPhase = ''
