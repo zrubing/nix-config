@@ -20,8 +20,41 @@ function fakeContext(envValues) {
   const snapshot = {
     get: name => (envValues[name] === undefined ? undefined : { value: envValues[name] }),
   }
+  const has = reference => (envValues[reference] ?? '').length > 0
+  const auth = {
+    /**
+     * 与上游同序的候选列表：`billing` 指定一种时只列那一种，`auto` 时按 accepts 顺序。
+     * 账号通道在测试里没有 account 服务，恒定未配置。
+     */
+    candidates(request) {
+      const kinds = request.billing === 'auto' ? request.accepts : [request.billing]
+      return kinds
+        .filter(kind => request.accepts.includes(kind))
+        .map(kind => ({
+          kind,
+          configured: async () => (kind === 'account' ? false : has(request.connections['api-key'].reference)),
+        }))
+    },
+    /** 返回第一个有值的凭据；账号通道没有 account 服务，返回 undefined。 */
+    async authorize(request) {
+      const kinds = request.billing === 'auto' ? request.accepts : [request.billing]
+      for (const kind of kinds) {
+        if (!request.accepts.includes(kind) || kind === 'account') continue
+        const reference = request.connections['api-key'].reference
+        const value = envValues[reference]
+        if ((value ?? '').length === 0) continue
+        return {
+          kind,
+          endpoint: request.destination.url,
+          reference,
+          headers: { 'x-api-key': value, authorization: `Bearer ${value}` },
+        }
+      }
+    },
+  }
   const ctx = {
     get: name => (name === 'launchEnvironment' ? snapshot : undefined),
+    deepseekAuth: auth,
     web: {
       registerSearchProvider: provider => {
         registered.search = provider

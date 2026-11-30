@@ -1,0 +1,8 @@
+{
+  "name": "dsh-fence-only-auth",
+  "version": "0.1.0",
+  "description": "DSH plugin: admission by source policy alone — the Host/Origin fence is the gate, no browser or API credential is required behind it.",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT"
+}

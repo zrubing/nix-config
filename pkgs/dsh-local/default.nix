@@ -5,8 +5,9 @@
 # 上游打包仓库（Moraxyc/deepseek-harness.nix）提供 installation、workspace、官方 bundle
 # 以及把插件组织成 bundle 的组合模型。本仓库在此之上还需要三样它没有的东西：
 #
-#   1. 本地补丁 —— web-auth-bypass（内网免浏览器 token，Host/Origin fence 保留）；
-#   2. 本地插件 —— 7 个自研插件 + 4 个 agent preset；
+#   1. 本地补丁 —— 只剩 config-editor 的归因隔离（见 runtimePatched）；内网免 token
+#      已上移到插件层（modules/home/dsh/plugins/fence-only-auth）；
+#   2. 本地插件 —— modules/home/dsh/plugins 下的自研插件 + 4 个 agent preset；
 #   3. MCP 条目 —— 由 modules/home/mcp-servers 的统一源渲染，随部署变化。
 #
 # 第三项的内容来自 modules/（servers.nix 是它的单一事实来源），所以由调用方以
@@ -53,11 +54,11 @@ let
   #     $DSH_HOME/profiles/<name>/node_modules/<包名> 软链到包目录（见 mkProfileSeeder
   #     的 sync_profile_links）。
   #
-  # 本文件因此只剩两件事：给 installation 打两个本地补丁（runtimePatched），以及按
+  # 本文件因此只剩两件事：给 installation 打一个本地补丁（runtimePatched），以及按
   # 旧方式构建本地 bundle。bundle 的 peer 解析改为链回 <runtime>/node_modules —— 与
   # installation 共用同一份包实例（上游 share-installation-packages.mjs 的同一意图）。
   #
-  # 代价：runtimePatched 需要复制整棵安装树（395MB）才能就地改两个文件；好处是
+  # 代价：runtimePatched 需要复制整棵安装树（395MB）才能就地改一个文件；好处是
   # 解析路径单一，不存在「一半包在补丁树、一半在原树」导致的重复实例。上游那份由
   # cachix（deepseek-harness-nix，已在本机 substituters 里）供给，只有这一层本地重构。
   dshRuntime = inputs.deepseek-harness.packages.${system}.dsh-runtime;
@@ -67,57 +68,45 @@ let
   #
   # 为什么改编译产物而不是源码：上游 dsh-workspace 从源码构建整个 monorepo，打源码
   # 补丁意味着放弃 cachix 缓存（本地实测 76 个 derivation 需重建）。本仓库只要改一行
-  # 准入判定，那行在编译产物里可精确定位，所以走 post-processing（秒级）。
+  # 归因判定，那行在编译产物里可精确定位，所以走 post-processing（秒级）。
   # 代价是对上游改写敏感，因此全部用 `--replace-fail`：上游一改这行，构建立刻失败
-  # 而不是静默变回「需要 token 登录」。
+  # 而不是静默退回旧行为。
   #
-  # 补丁内容：
+  # 补丁：dsh-config-editor 的 edit —— 整轮写入跑在编辑器自己的 async scope 里。
+  #   上游 = `edit` 的 `run` 闭包在调用者的 async 上下文里执行，而它做的事全是 dsh
+  #          自己的引导工作：`reconcileProfilePatches(root, …)`（末句是
+  #          `ctx.emit("app-boot/config-reload")`，app-boot:3507）、root include 的
+  #          `entry.update(...)`（即守卫里的 `root.fiber.update`）、loader 等待。
+  #          dsh-tui 会全局改写 `Fiber.prototype._execute`，把插件回调的**每一个
+  #          异步延续**都打上 activation token（host-access.js 自注："Carry an
+  #          activation token through every async continuation created by a Cordis
+  #          plugin callback"），并守卫组合根的 events.emit / fiber.* 等方法。
+  #          于是宿主插件发起的 settings 写入必定撞上
+  #            dsh-tui: root.events.emit is unavailable from a plugin activation
+  #          （2026-09-29 实测：`edit` 进门第一件事就是
+  #          `reconcileProfilePatches(root, beforePatches)`，连无变化的对账都过不去），
+  #          随后被 edit 的 catch 写回 before → 一个字节都不落盘
+  #          （`~/.dsh/profiles/nix-dsh-tui/cordis.patch.yml` 停在 17 字节模板）。
+  #   本地 = 这轮写入是宿主在替调用者改配置，不是调用者在驱动组合根，所以整轮跑在
+  #          config-editor 自己的 AsyncResource scope 里，继承来的归因随之消失。
+  #          守卫本身一个字节都不动：reload 期间每个插件体的 activation 仍由 dsh-tui
+  #          的 runActivation 各自设 token（token.fiber ≠ rootFiber），插件照样被拒。
+  #          残留面：reload 期间由 cordis 派发、不经 `_execute` 的插件回调（如
+  #          `internal/plugin` 监听器）也会失去继承的归因；这类回调本就不是写配置的
+  #          主体，且插件与宿主同进程，守卫是纪律边界而非沙箱，接受。
   #
-  #   1. dsh-client-connection 的 HostConnectionService
-  #      上游 = 先过 Host/Origin fence，再过浏览器会话 cookie；未持 cookie 一律 401，
-  #             索引页也必须走 ?token= 交换。
-  #      本地 = 过了 fence 就免 cookie。fence 本身已挡住 DNS rebinding 与跨站
-  #             （实测非信任 Host → 401），cookie 这层在内网反代部署里只是登录摩擦。
-  #
-  #      适配记录（0.2.1-alpha.4）：requestRejection 退化成 admit() 的薄包装，判决整体
-  #      搬进 admit —— fence（isTrusted）→ 浏览器 cookie → API operator cookie → 401。
-  #      本地只删判决尾部，fence 与 disposed 两支照旧（/api 路由与 socket 升级都直接调
-  #      admit，删尾部是唯一能同时覆盖两者的位置）。新增的 /connect 换 operator 凭证
-  #      那条路由不动：内网部署不用它，改它等于给 authorizeConnect 也开一个口子。
-  #
-  #      适配记录（0.2.1-alpha.2）：上游给 isAuthenticated / authorizeIndex 各加了
-  #      `secure` 参数（由监听器自身协议决定 cookie 是否带 Secure），isTrustedApiRequest
-  #      也从 2 参变 4 参 —— 新增 bindHost / protocol 决定监听器绑定地址的接受与默认
-  #      端口归一化。替换串必须把监听器自己的 host/protocol 一并传下去：漏掉 bindHost
-  #      会让「Host 等于监听器绑定 IP」这一支恒为假（该分支不读 trustedHosts），
-  #      漏掉 protocol 会让 https 默认端口按 http 归一化。
-  #      authorizeIndex 体内没有现成的 carrier，替换串自己取一次（与 requestRejection 同构）。
-  #
-  #   2. dsh-config-editor 的 edit：整轮写入跑在编辑器自己的 async scope 里。
-  #      上游 = `edit` 的 `run` 闭包在调用者的 async 上下文里执行，而它做的事全是 dsh
-  #             自己的引导工作：`reconcileProfilePatches(root, …)`（末句是
-  #             `ctx.emit("app-boot/config-reload")`，app-boot:3507）、root include 的
-  #             `entry.update(...)`（即守卫里的 `root.fiber.update`）、loader 等待。
-  #             dsh-tui 会全局改写 `Fiber.prototype._execute`，把插件回调的**每一个
-  #             异步延续**都打上 activation token（host-access.js 自注："Carry an
-  #             activation token through every async continuation created by a Cordis
-  #             plugin callback"），并守卫组合根的 events.emit / fiber.* 等方法。
-  #             于是宿主插件发起的 settings 写入必定撞上
-  #               dsh-tui: root.events.emit is unavailable from a plugin activation
-  #             （2026-09-29 实测：`edit` 进门第一件事就是
-  #             `reconcileProfilePatches(root, beforePatches)`，连无变化的对账都过不去），
-  #             随后被 edit 的 catch 写回 before → 一个字节都不落盘
-  #             （`~/.dsh/profiles/nix-dsh-tui/cordis.patch.yml` 停在 17 字节模板）。
-  #      本地 = 这轮写入是宿主在替调用者改配置，不是调用者在驱动组合根，所以整轮跑在
-  #             config-editor 自己的 AsyncResource scope 里，继承来的归因随之消失。
-  #             守卫本身一个字节都不动：reload 期间每个插件体的 activation 仍由 dsh-tui
-  #             的 runActivation 各自设 token（token.fiber ≠ rootFiber），插件照样被拒。
-  #             残留面：reload 期间由 cordis 派发、不经 `_execute` 的插件回调（如
-  #             `internal/plugin` 监听器）也会失去继承的归因；这类回调本就不是写配置的
-  #             主体，且插件与宿主同进程，守卫是纪律边界而非沙箱，接受。
-  #
-  # 补丁 2 是上游 bug 的本地兜法，上游修好后删除即可；`--replace-fail` 会在
+  # 这一条是上游 bug 的本地兜法，上游修好后删除即可；`--replace-fail` 会在
   # 上游改写这些行时先炸构建，不会静默退回旧行为。
+  #
+  # 曾经的「web-auth-bypass」补丁已删除（2026-11-30）：上游 0.2.3-alpha.2 把凭证校验
+  # 从 `admit()` 体内抽成 `connection.authentication` 注册表 —— admit 与
+  # `webserver/authorize` 都变成「过 fence → 问注册表」，注册表自己声明
+  # "without applying an HTTP response or source policy"。于是「过了 fence 即放行」
+  # 从改编译产物降级成一个本地 provider 插件
+  # （modules/home/dsh/plugins/fence-only-auth，随 web / superagent profile 进装配）。
+  # 顺带作废的还有两段适配记录（0.2.1-alpha.2 的 secure/bindHost/protocol 参数、
+  # 0.2.1-alpha.4 把判决整体搬进 admit）：两次都是同一根因 —— 锚在函数体上，
+  # 上游每改一次就得重新考古。
   #
   # 曾经的「OpenCode Go 会话头」补丁已删除（2026-11-04）：上游 0.2.2-alpha.3 把请求头
   # 处理重写成受支持的扩展点 —— 适配器在发请求前跑 `llm-pi-ai/request-headers`
@@ -134,21 +123,7 @@ let
   runtimePatched =
     let
       version = dshVersion;
-      rel = "node_modules/@deepseek-ai/dsh-client-connection/lib/index.js";
       configEditorRel = "node_modules/@deepseek-ai/dsh-config-editor/lib/index.js";
-
-      # admit() 尾部的鉴权判决（alpha.4 起 requestRejection 只是它的薄包装，/api 路由
-      # 与 socket 升级都直接调 admit）。整段删掉，只留前面的 fence 与 disposed。
-      # 行首两个制表符是 JS 产物自己的缩进：用 "\t" 显式写出，不写字面制表符 ——
-      # `''` 字符串的公共缩进只按空格计算，字面制表符会把整段裁剪算错。
-      admitAuthTail = lib.concatMapStrings (line: "\t\t${line}\n") [
-        ''const secure = this.owner.get("webServer")?.protocol === "https:";''
-        ''if (this.browserAuth.isAuthenticated(request, secure)) return { peer: this.browserPeer };''
-        ''const id = this.browserAuth.authenticateApi(request, secure);''
-        ''const record = id === void 0 ? void 0 : this.peers.get(id);''
-        ''return record === void 0 ? { rejection: 401 } : { peer: record.peer };''
-      ];
-      admitAllowed = "\t\treturn { peer: this.browserPeer };\n";
     in
     upstreamPkgs.runCommand "dsh-runtime-patched"
       {
@@ -164,9 +139,10 @@ let
         meta = dshRuntime.meta or { };
       }
       ''
-        # 整棵树取真副本（395MB，秒级）：只链子目录会让「被链的包 import 兄弟包」时
-        # 绕回上游树，补丁只对一部分调用者生效（两份 dsh-client-connection 实例）。
-        # 真副本里每个文件的真实路径都在 $out 下，解析路径唯一。
+        # 整棵树取真副本（395MB，秒级）：写补丁要的是**可写**的真实文件。若只做
+        # 软链农场，`$out` 里那个包的路径指向只读上游树，`substituteInPlace` 直接
+        # 写不进去；改成「软链农场 + 只把那一个包拷成真目录」虽可行，但解析路径从此
+        # 分两种。真副本里每个文件的真实路径都在 $out 下，解析路径唯一。
         #
         # 硬链接（`cp -al`）在 sandbox 里不可用：build 的 $out 与只读 store 挂在
         # overlay 的不同层，`ln` 直接 EXDEV（2026-11-12 实测，同一 device id 也失败）。
@@ -176,24 +152,7 @@ let
         cp -a ${dshRuntime}/. "$out"/
         chmod -R u+w "$out"
 
-        f="$out/${rel}"
-        [ -f "$f" ] || {
-          printf 'dsh-local: installation layout changed, missing %s\n' ${rel} >&2
-          exit 1
-        }
-
-        substituteInPlace "$f" \
-          --replace-fail \
-          ${lib.escapeShellArg admitAuthTail} \
-          ${lib.escapeShellArg admitAllowed}
-
-        substituteInPlace "$f" \
-          --replace-fail \
-          'return this.browserAuth.authorizeIndex(request, response, this.ctx.get("webServer")?.protocol === "https:");' \
-          'const carrier = this.ctx.get("webServer");
-return isTrustedApiRequest(request, this.trustedHosts, carrier?.host, carrier?.protocol ?? "http:") || this.browserAuth.authorizeIndex(request, response, carrier?.protocol === "https:");'
-
-        # ── 补丁 2：dsh-config-editor 的 edit 脱离调用者归因 ─────────────────
+        # ── 补丁：dsh-config-editor 的 edit 脱离调用者归因 ───────────────────
         ce="$out/${configEditorRel}"
         [ -f "$ce" ] || {
           printf 'dsh-local: installation layout changed, missing %s\n' ${configEditorRel} >&2
@@ -211,7 +170,7 @@ import { withFileLock, writeFileAtomic } from "@deepseek-ai/dsh-atomic-write";
 // LOCAL PATCH (nix-config)：整轮写入跑在编辑器自己的 async scope 里，剥掉继承自
 // 调用者的 dsh-tui activation 归因。守卫本身不动：reload 期间每个插件体的 activation
 // 仍由 dsh-tui 的 runActivation 各自设 token，插件照样被拒。
-// 见 pkgs/dsh-local/default.nix 补丁 2。
+// 见 pkgs/dsh-local/default.nix 的 installation 本地补丁。
 const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
 
         substituteInPlace "$ce" \
@@ -360,7 +319,7 @@ const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
     ];
     src = upstreamPkgs.fetchurl {
       url = "https://registry.npmjs.org/@deepseek-ai/dsh-acp/-/dsh-acp-${dshVersion}.tgz";
-      hash = "sha256-IgZ1kEtdt7Grnk1dkmXE2k4e0MvF4QkABROuAUR5izI=";
+      hash = "sha256-5vrioZjdPF2zFKJq74QZDM9PyxqhR64wX5JbP7o1nvM=";
     };
   } ''
     mkdir -p $out
@@ -398,7 +357,7 @@ const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
   acpAppSrc = npmSrc {
     name = "@deepseek-ai/dsh-acp-app";
     version = dshVersion;
-    hash = "sha256-vwVsUpEXVJwodrhW1R2dtuaBNw84z75vr5cYG3ZquX0=";
+    hash = "sha256-UicpSl+zuAjqhtU9N514HR0hBMfqoEL1iUZnaWIXAvM=";
   };
 
   # 给一个 bundle 的 node_modules 补上它自己 import 的**非 peer** 依赖。
@@ -843,6 +802,28 @@ const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
     meta.description = "Route-aware DeepSeek web search: official endpoint on deepseek-official/deepseek-account routes, relay gateway on every other route";
   };
 
+  # 内网免浏览器 token：上游 0.2.3-alpha.2 把凭证校验从 `admit()` 体内抽成
+  # `connection.authentication` 注册表，`admit()` 与 `webserver/authorize` 都变成
+  # 「过 Host/Origin fence → 问注册表」。这个 provider 对走到它的请求一律放行 ——
+  # 与旧编译产物补丁同一语义（fence 仍是唯一门），但挂在受支持的扩展点上，上游改
+  # admit 不会再炸构建。
+  #
+  # 不删除上游的 `authentication-token` 行：providers 按注册顺序试，持签名 cookie 的
+  # 浏览器与 API operator 凭证仍由它先验，`dsh web` 打印的 `?token=` 入口照旧可用；
+  # 这个 provider 只兜「没有凭证」的那部分（回环直连的 dsh-tui-remote、内网反代访问）。
+  # 只进装了 web-app 的 profile（connection 行在那才有）—— 见 modules/home/dsh。
+  fenceOnlyAuth = mkBundle {
+    name = "dsh-fence-only-auth";
+    src = pluginsDir + "/fence-only-auth";
+    patch = patchText "dsh-fence-only-auth" ''
+      - insert:
+          - id: authentication-fence-only
+            name: dsh-fence-only-auth
+            config: {}
+    '';
+    meta.description = "Admission by source policy alone: the Host/Origin fence is the gate, no browser or API credential behind it";
+  };
+
   # 确定性压缩后端的说明符，被三处引用：my-minimal / my-router-standard 的 rewrites
   # 条目，以及 my-ptc 里把那行 shipped `compaction-basic` 换成它（presets.nix）。
   # 单点定义 —— 此前 presets.nix 走 `strenv(BLACKHOLE_COMPACTION)` 取一个从未定义
@@ -1284,6 +1265,8 @@ in
     mkDsh
     mkDshHostPackage
     acpBundles
+    # web / superagent profile 的免凭证准入行（见 fenceOnlyAuth 上方）。
+    fenceOnlyAuth
     # CLI 消费者要拿它的 lib/cli.js：这条依赖不走 hostBundles 的装配，直接引用包路径。
     autosync
     ;

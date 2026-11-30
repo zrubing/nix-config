@@ -86,7 +86,7 @@
 3. `streamBaseUrl` 用于非浏览器宿主（Node socket），`createWebSocket` 负责携带鉴权。
 4. 鉴权两条路：
    - **上游正规路**：启动 token → `GET /connect?token=…&interactions=answer` → 302 + 签名 cookie → `/api/remote.mux`；或 API operator 凭证。
-   - **本仓库现状**：`web-auth-bypass` 内核补丁已把"过了 Host/Origin fence 即放行"落进 `admit()`，回环直连不需要 cookie。设计上仍保留 token 路，避免把回环豁免当成协议前提。
+   - **本仓库现状**：本地 provider `dsh-fence-only-auth` 已在 `connection.authentication` 注册表里提供"过了 Host/Origin fence 即放行"，回环直连不需要 cookie（0.2.3-alpha.2 起；此前是改 `admit()` 的编译产物补丁）。设计上仍保留 token 路，避免把回环豁免当成协议前提。
 5. 连接代际：`connection.generation` / `connection/reset` 事件；重连后所有 wire-derived 缓存必须重拉，长流自己恢复（`RemoteJournalStream` / `RemoteSnapshotStream` 已内置 resume 语义）。
 
 ### 4.2 会话数据
@@ -259,7 +259,7 @@ await ctx.remote.$mount(TYPERT_REMOTE)  // 每个 * /lib/typert.remote-client.js
 3. `session/follow({ address: { kind: 'session', sessionId }, maxMessages })` 是单会话流：首帧 `snapshot`（header / cursor / records / hasMore / projections / assistantStream），之后是 `event` 与 `assistant-stream` 帧。
 4. projections 覆盖：title、goal、tokenUsage、contextPressure、contextBreakdown、inbox、sessionStats、turnOutline、agentPreset、userQuestions、permissions、workingDirectory、subagentCatalog、subagentTiming、subagent、todos、plan、modelSelection、sessionListMetadata、imageLimits。
 5. `session/prompt` 的请求体：`{ requestId, sessionId, mode: 'queue'|'steer', content: [{type:'text',text}] }` —— 返回 `{accepted:true}`；随后 follow 流上能看到 `agent/inbox/spliced → turn/start → step/start → request/header → … → step/end → turn/end`。
-6. 鉴权：本仓库的 `web-auth-bypass` 补丁下，回环直连**无需 cookie**；未走 `/connect` 换 token。
+6. 鉴权：本仓库的 `dsh-fence-only-auth` provider 下，回环直连**无需 cookie**；未走 `/connect` 换 token。
 
 ### 12.3 未验证 / 新发现
 
@@ -736,7 +736,7 @@ probe follow → history events=74 cwd=/home/jojo/nix-config，live 帧正常到
 
 两点顺带被验证：
 
-1. `web-auth-bypass` 的回环免 cookie 对客户端库同样成立（没有 token 也能连 `/api`）；
+1. fence-only 准入（当时是 `web-auth-bypass` 补丁，现为 `dsh-fence-only-auth` provider）的回环免 cookie 对客户端库同样成立（没有 token 也能连 `/api`）；
 2. `InfoPanel` 的 id 截断修复是必要的——真实会话里确实存在**没有** `session-` 前缀的 id，
    `shortId()` 只在存在前缀时剥一段，两种形态都截得到有意义的尾巴。
 

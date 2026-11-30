@@ -173,8 +173,9 @@ let
     description = "dsh web profile: start in full access (no sandbox, no approvals)";
   };
 
-  # 浏览器 cookie 默认只有 30 天有效期（client-connection 的 cookieMaxAgeDays）。
-  # 拉到 10 年，是为了「不打 web-auth-bypass 补丁」也能长期免 token：
+  # 浏览器 cookie 默认只有 30 天有效期（dsh-host-authentication-token 的
+  # cookieMaxAgeDays）。拉到 10 年，是为了「不依赖 fence-only 准入」也能长期免 token ——
+  # 换 npm 版 dsh、或哪天本地 provider 被摘掉时，这条路仍是入口：
   #
   #   1. `dsh-web-url` 从 journal 里拿本次进程的 `?token=…` 启动 URL（token 每进程
   #      随机，只在进程存活期间有效）；
@@ -182,28 +183,33 @@ let
   #      重启进程不会让已签发的 cookie 失效）；
   #   3. 此后到 cookie 过期前都不用再拿 token。新增设备/清 cookie 时才重来一次。
   #
-  # 与 webPermissionBundle 是不同的插件 id（connection vs sandbox-policy），
-  # 且 config 是整块替换：这里只写 cookieMaxAgeDays，不碰 trustedHosts ——
-  # trustedHosts 走 `--trusted-host` 那个命令行服务，不在这份 config 里。
+  # 与 webPermissionBundle 是不同的插件 id（authentication-token vs sandbox-policy），
+  # 且 config 是整块替换：这里只改 cookieMaxAgeDays，其余键从上游原文取。
   #
-  # id 在 0.2.2-rc.1 从 `client-connection` 改成 `connection`（同一个
-  # @deepseek-ai/dsh-client-connection 插件）。写错时 dsh 只打一行
-  # `patch: entry "..." not found` 然后跳过，cookie 静默退回默认 7 天 ——
-  # `--dump-config 2>&1 | grep 'not found'` 是升级后该跑的检查。
+  # 行 id / 键位置都是版本敏感的：0.2.2-rc.1 把 id 从 `client-connection` 改成
+  # `connection`；0.2.3-alpha.2 又把凭证校验拆成独立插件
+  # （@deepseek-ai/dsh-host-authentication-token），`cookieMaxAgeDays` 随之搬到
+  # `authentication-token` 行 —— 写错时 dsh 只打一行 `patch: entry "..." not found`
+  # 然后跳过，cookie 静默退回默认 30 天。所以这里先断言行存在（构建期炸），
+  # `--dump-config 2>&1 | grep 'not found'` 仍是升级后该跑的检查。
   #
-  # config 必须是**上游整份**再改一个键：上游这一行带着
-  # `trustedHosts: !!js ctx.webStartup.trustedHosts`（`--trusted-host` 的值由
-  # 命令行服务注入），整块替换若只写 cookieMaxAgeDays，内网 Host 头直接 403
-  # （2026-11-12 实测：`curl -H 'Host: <LAN 名>' /api/...` → 403）。
-  # 与 presetDefaultRow / tuiDisplayRow 同法：运行时从上游 bundle 原文提取。
+  # 与 presetDefaultRow / tuiDisplayRow 同法：从上游 bundle 原文提取整份 config
+  # 再改目标键，这样上游新增键时自动跟随。
   webConnectionRow = pkgs.runCommand "dsh-web-connection-row.yml" {
     nativeBuildInputs = [ pkgs.yq-go ];
   } ''
+    patch=${dshLocal.runtimePatched}/node_modules/@deepseek-ai/dsh-web-app/cordis.patch.yml
+    rows=$(yq -r '[.. | select(tag == "!!map") | select(.id? == "authentication-token")] | length' "$patch")
+    [ "$rows" -eq 1 ] || {
+      printf 'dsh-local: web-app patch has %s authentication-token rows, expected exactly 1\n' "$rows" >&2
+      exit 1
+    }
+
     yq -n '
-      (load("${dshLocal.runtimePatched}/node_modules/@deepseek-ai/dsh-web-app/cordis.patch.yml")
-        | [.. | select(tag == "!!map") | select(.id? == "connection")]
-        | .[0].config) as $cfg
-      | [ { "id": "connection", "config": ($cfg | .cookieMaxAgeDays = 3650) } ]
+      (load("'"$patch"'")
+        | [.. | select(tag == "!!map") | select(.id? == "authentication-token")]
+        | (.[0].config // {})) as $cfg
+      | [ { "id": "authentication-token", "config": ($cfg | .cookieMaxAgeDays = 3650) } ]
     ' > $out
   '';
 
@@ -323,7 +329,15 @@ let
   dshProfiles = {
     web = {
       requiresWeb = true;
-      bundles = hostBundles ++ dshLocal.webBundles ++ [ webPermissionBundle webConnectionBundle presetDefaultBundle ];
+      bundles = hostBundles ++ dshLocal.webBundles ++ [
+        webPermissionBundle
+        webConnectionBundle
+        presetDefaultBundle
+        # 内网免 token 的准入行。只对装了 web-app 的 profile 有意义：它 inject
+        # `connection` / `connection.authentication`，那两个服务由 web-app 的
+        # connection 行提供。
+        dshLocal.fenceOnlyAuth
+      ];
     };
     headless.bundles = hostBundles;
     # multica runtime：与 headless 同一套 host bundle（provider 表、MCP、权限
@@ -379,6 +393,9 @@ let
       bundles = [
         llmRoutesBundle
         webPermissionBundle
+        # 它的面板同样是 web-app 组合（requiresWeb → 上游追加 web-app），
+        # 准入与 web profile 同源：过了 fence 就不要浏览器 cookie。
+        dshLocal.fenceOnlyAuth
         superagentBundle
       ];
     };
@@ -615,7 +632,7 @@ let
 
   # 取本次 dsh-web 进程的带 token 启动 URL（journal 里的 `dsh web: http://…/?token=…`）。
   # 用途见 webConnectionBundle：浏览器打开一次换 10 年有效的签名 cookie，之后不用再
-  # 拿 token。打了 web-auth-bypass 补丁时这条只是备用。
+  # 拿 token。`dsh-fence-only-auth` 在场（本仓库默认）时这条只是备用。
   #
   # token 每进程随机，只能取**当前**那次启动打印的那行；`-n 500` 限住范围，
   # 免得日志长时捞到上一次进程的旧 token（旧 token 对新进程只会 401，不如直接报错）。

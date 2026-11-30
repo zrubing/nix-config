@@ -30,6 +30,13 @@
 `web_search_20250305` 服务端工具、结果块解析、错误分类、取消语义都由它承担，
 本包只负责选实例和给 options。
 
+凭据不再由本包解析：0.2.3-alpha.2 起上游把「账号登录 / API key」两种凭证收进
+`ctx.deepseekAuth`，provider 的 options 只需给一个 `authorize(endpoint)` 回调。
+本包按侧构造申请（`connections['api-key']` 绑端点基址与凭据引用；账号 token 只在
+`deepseek-account` 路由申请，且不声明连接——账号部署由 `deepseekAccount` 按目标
+origin 放行），优先级仍是「账号 → API key」，与旧的 `deepSeekApiKeyConfigured`
+系列 helper 同一语义。
+
 ## 接线
 
 `pkgs/dsh-local/default.nix` 把它编成 bundle 并放进 `webBundles`（仅 web profile）。

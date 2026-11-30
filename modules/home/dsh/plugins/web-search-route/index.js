@@ -17,8 +17,8 @@
  * ## 为什么复用上游的 provider 类，而不是重写 HTTP
  *
  * 一次服务端搜索 = Anthropic Messages + `web_search_20250305` server tool，再解析
- * `web_search_tool_result` 块。这部分（含凭据优先级、错误分类、取消、endpoint 诊断文案）
- * 全在 `DeepSeekSearchProvider` 里，且该类已被上游导出。这里只做**两件事**：
+ * `web_search_tool_result` 块（含错误分类、取消、endpoint 诊断文案）。这部分全在
+ * `DeepSeekSearchProvider` 里，且该类已被上游导出。这里只做**两件事**：
  *
  *   1. 按 `request.llmProvider` 选实例；
  *   2. 给两个实例各自的 options（端点、凭据引用、模型名）。
@@ -36,8 +36,19 @@
  *
  * ## 凭据
  *
- * 两把 key 都经 `@deepseek-ai/dsh-llm-deepseek` 的共享 helper 解析：credentials 服务
- * 优先，缺失时回落到启动环境。relay 侧不解析 DeepSeek 账号 token（网关不认）。
+ * 0.2.3-alpha.2 把 DeepSeek 的两种凭证（账号登录 / API key）收进
+ * `ctx.deepseekAuth`，provider 的 options 也从「自己解析 key」改成
+ * 「`authorize(endpoint)` 交一次已解析的请求头」。所以这里不再直接读 credentials /
+ * 启动环境，只构造 `authorize` 的请求：
+ *
+ *   - **API key**：`connections['api-key']` 绑定该侧的 baseURL 与凭据引用，
+ *     `deepseekAuth` 按引用取值（credentials 优先，回落启动环境）；
+ *   - **账号 token**：只在 `deepseek-account` 路由上申请。它不声明连接 ——
+ *     账号的部署归 `deepseekAccount` 服务所有，由它按目标 origin 放行，替它猜一个
+ *     baseURL 反而会绕过那层校验。relay 侧永不申请账号 token（网关不认）。
+ *
+ * 优先级与旧实现一致：account 路由先账号、后 API key；其余路由只看 API key。
+ * 两次申请按序调用 `authorize`，第一次返回 undefined 才试第二种。
  *
  * PEER 依赖：`@deepseek-ai/*` 由 installation 提供（mk-bundle 把 node_modules 链回
  * `<runtime>/node_modules`），本包零私有运行期依赖。
@@ -46,18 +57,15 @@
 import z from '@deepseek-ai/schemastery'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
-import {
-  deepSeekApiKeyConfigured,
-  rejectDeepSeekAccountToken,
-  resolveDeepSeekAccountToken,
-  resolveDeepSeekApiKey,
-} from '@deepseek-ai/dsh-llm-deepseek'
 import { DeepSeekSearchProvider } from '@deepseek-ai/dsh-web-search-deepseek'
 
 export const name = 'web-search-route'
 
-/** `web` 是注册目标；没有它的 profile（TUI/headless）里本插件不激活。 */
-export const inject = ['web']
+/**
+ * `web` 是注册目标（没有它的 profile 里本插件不激活）；`deepseekAuth` 是凭据来源，
+ * 0.2.3-alpha.2 起由它统一释放账号 token 与 API key 的请求头。
+ */
+export const inject = ['web', 'deepseekAuth']
 
 /** 本 provider 在 `ctx.web` 注册表里的 id，也是 `web.searchProvider` 要 pin 的值。 */
 export const ROUTE_PROVIDER_ID = 'deepseek-route'
@@ -102,6 +110,9 @@ export const Config = z.object({
 /** 把上游 provider 的固定字段集中在一处，两条侧只差端点/凭据/模型。 */
 const API_VERSION = '2023-06-01'
 
+/** `deepseekAuth` 的 `consumer` / 诊断文案里的 owner。 */
+const CONSUMER = name
+
 /**
  * 当前 initiator 会话的模型路由。上游用它判断账号 token；这里用它判断分派方向。
  * 无会话（脚本直调）时返回 undefined。
@@ -145,84 +156,134 @@ function relayBaseURL(ctx, envName) {
 }
 
 /**
- * 官方侧的可用性检查：account 路由先看账号 token（与上游同序），再看 API key。
- * 只读配置，不发网络请求；读取失败按不可用处理（搜索本身也会在读失败处失败）。
- * @param ctx - 插件上下文。
- * @param apiKeyEnv - 官方侧凭据引用。
- * @param route - 本次搜索所属的模型路由。
- * @param configuredBaseURL - `officialBaseURL` 配置值，空串表示未配置。
- * @returns 是否具备发请求所需的凭据。
+ * 构造一次「向 `deepseekAuth` 申请凭据」的请求。
+ *
+ * 端点走绝对 URL（`destination.url`）：`candidate()` 只在它与声明的连接同源时才
+ * 放行，这正是账号 token 不会被发去陌生端点的保护。
+ *
+ * 只声明 `api-key` 连接：账号侧的部署归 `deepseekAccount` 服务所有，由它按目标
+ * origin 放行；这里替它写一个 baseURL 反而会绕过那层校验。
+ *
+ * @param spec - 该次申请的全部事实。
+ * @param spec.route - 模型路由 id，可为 undefined。
+ * @param spec.endpoint - 实际要发的 `<baseURL>/messages`。
+ * @param spec.baseURL - 该侧端点基址（与 endpoint 同源）。
+ * @param spec.reference - 该侧凭据引用。
+ * @param spec.billing - 这次只试哪一种凭据。
+ * @param spec.accepts - 这次允许的凭据种类。
+ * @returns `ctx.deepseekAuth` 的 request。
  */
-async function officialReady(ctx, apiKeyEnv, route, configuredBaseURL) {
-  if (route === ACCOUNT_ROUTE) {
-    const account = ctx.get('deepseekAccount')
-    if (account !== undefined) {
-      let token
-      try {
-        token = await account.resolveToken(`${officialBaseURL(ctx, configuredBaseURL)}/messages`)
-      } catch {
-        return false
-      }
-      if (token !== undefined && token.length > 0) return true
-    }
-  }
-  try {
-    return await deepSeekApiKeyConfigured(ctx, apiKeyEnv)
-  } catch {
-    return false
+function authRequest({ route, endpoint, baseURL, reference, billing, accepts }) {
+  return {
+    consumer: CONSUMER,
+    accepts,
+    billing,
+    route,
+    destination: { url: endpoint },
+    connections: { 'api-key': { baseURL, reference } },
+    apiKeyHeaders: ['x-api-key', 'authorization'],
   }
 }
 
 /**
- * relay 侧的可用性检查：只看 API key 是否存在。
- * @param ctx - 插件上下文。
- * @param apiKeyEnv - relay 侧凭据引用。
+ * 该侧在这条路由上按优先级要试的凭据申请。
+ *
+ * 顺序与旧实现一致：account 路由 = 账号 token 再 API key；其余 = 只用 API key。
+ * `deepseekAuth.authorize` 一次只按 `billing` 试一种，所以「先账号后 key」是两次调用。
+ *
+ * @param spec - 该侧的路由与端点事实。
+ * @param spec.side - `official` 或 `relay`。
+ * @param spec.route - 模型路由 id，可为 undefined。
+ * @param spec.endpoint - 实际要发的 `<baseURL>/messages`。
+ * @param spec.baseURL - 该侧端点基址。
+ * @param spec.reference - 该侧凭据引用。
+ * @returns 按优先级排列的申请，至少一条。
+ */
+function authRequests({ side, route, endpoint, baseURL, reference }) {
+  const apiKey = authRequest({
+    route,
+    endpoint,
+    baseURL,
+    reference,
+    billing: 'api-key',
+    accepts: ['api-key'],
+  })
+  if (side !== 'official' || route !== ACCOUNT_ROUTE) return [apiKey]
+  const account = authRequest({
+    route,
+    endpoint,
+    baseURL,
+    reference,
+    billing: 'account',
+    accepts: ['account'],
+  })
+  return [account, apiKey]
+}
+
+/**
+ * 该侧在这条路由上是否已有可用凭据（与上游 `web-search-deepseek` 的 `ready` 同义）。
+ *
+ * 只查存在性：不读 key 的值、不发网络请求。未解析的连接或读取失败都按不可用处理 ——
+ * 真去搜索时那里会以错误暴露，而不是在这里猜。
+ *
+ * @param ctx - 插件上下文（读 `deepseekAuth`）。
+ * @param spec - 该侧的路由与端点事实，同 {@link authRequests}。
  * @returns 是否具备发请求所需的凭据。
  */
-async function relayReady(ctx, apiKeyEnv) {
-  try {
-    return await deepSeekApiKeyConfigured(ctx, apiKeyEnv)
-  } catch {
-    return false
+async function sideReady(ctx, { side, route, endpoint, baseURL, reference }) {
+  for (const request of authRequests({ side, route, endpoint, baseURL, reference })) {
+    for (const candidate of ctx.deepseekAuth.candidates(request)) {
+      if ('unresolved' in candidate) return false
+      try {
+        if (await candidate.configured()) return true
+      } catch {
+        return false
+      }
+    }
   }
+  return false
 }
 
 /**
  * 注册按路由分派的搜索 provider。
- * @param ctx - 插件上下文，需已挂载 `web` 服务。
+ * @param ctx - 插件上下文，需已挂载 `web` 与 `deepseekAuth`。
  * @param config - 已应用默认值的配置段。
  */
 export function apply(ctx, config) {
   const officialRef = credentialRef(config.officialApiKeyEnv)
   const relayRef = credentialRef(config.relayApiKeyEnv)
 
-  const official = new DeepSeekSearchProvider(() => ({
-    resolveAccountToken: async (endpoint) => {
-      if (currentRoute(ctx) !== ACCOUNT_ROUTE) return undefined
-      return await resolveDeepSeekAccountToken(ctx, endpoint)
-    },
-    rejectAccountToken: token => rejectDeepSeekAccountToken(ctx, token),
-    resolveApiKey: () => resolveDeepSeekApiKey(ctx, officialRef),
-    apiKeyEnv: officialRef,
-    baseURL: officialBaseURL(ctx, config.officialBaseURL),
-    model: config.officialModel,
-    apiVersion: API_VERSION,
-    maxTokens: config.maxTokens,
-    maxUses: config.maxUses,
-    recordRequest: request => recordSearchRequest(ctx, request),
-  }))
+  /** 该路由对应的侧 + 端点 + 凭据引用。 */
+  const specFor = route => {
+    const side = route !== undefined && OFFICIAL_ROUTES.has(route) ? 'official' : 'relay'
+    const baseURL = side === 'official' ? officialBaseURL(ctx, config.officialBaseURL) : relayBaseURL(ctx, config.relayBaseURLEnv)
+    return { side, baseURL, reference: side === 'official' ? officialRef : relayRef }
+  }
 
-  const relay = new DeepSeekSearchProvider(() => ({
-    // relay 网关不认 DeepSeek 账号 token：只走它自己的 API key。
-    resolveApiKey: () => resolveDeepSeekApiKey(ctx, relayRef),
-    apiKeyEnv: relayRef,
-    baseURL: relayBaseURL(ctx, config.relayBaseURLEnv),
-    model: config.relayModel,
-    apiVersion: API_VERSION,
-    maxTokens: config.maxTokens,
-    maxUses: config.maxUses,
-    recordRequest: request => recordSearchRequest(ctx, request),
-  }))
+  /** 一侧的 options：端点/模型差异之外，authorize 按序申请该侧的凭据。 */
+  const optionsFor = side => () => {
+    const baseURL = side === 'official' ? officialBaseURL(ctx, config.officialBaseURL) : relayBaseURL(ctx, config.relayBaseURLEnv)
+    const reference = side === 'official' ? officialRef : relayRef
+    return {
+      // 没有字面 key：凭据一律由 deepseekAuth 现取（credentials 优先，回落启动环境）。
+      baseURL,
+      model: side === 'official' ? config.officialModel : config.relayModel,
+      apiVersion: API_VERSION,
+      maxTokens: config.maxTokens,
+      maxUses: config.maxUses,
+      apiKeyEnv: reference,
+      authorize: async (endpoint, signal) => {
+        for (const request of authRequests({ side, route: currentRoute(ctx), endpoint, baseURL, reference })) {
+          const authorization = await ctx.deepseekAuth.authorize(request, signal)
+          if (authorization !== undefined) return authorization
+        }
+      },
+      recordRequest: request => recordSearchRequest(ctx, request),
+    }
+  }
+
+  const official = new DeepSeekSearchProvider(optionsFor('official'))
+  const relay = new DeepSeekSearchProvider(optionsFor('relay'))
 
   /**
    * 分派：没有模型路由（脚本直调）时按 relay 处理——本仓库的会话模型默认就在 relay 上。
@@ -239,11 +300,12 @@ export function apply(ctx, config) {
       zh: '按当前模型路由选择 DeepSeek 服务端搜索的端点：官方/账号路由走官方，其余走 relay 网关。搜索不按次收费，每次搜索消耗模型 token。',
     },
     available: () => official.available() || relay.available(),
-    ready: async (llmProvider) => {
+    ready: async llmProvider => {
       const route = llmProvider ?? currentRoute(ctx)
-      return OFFICIAL_ROUTES.has(route)
-        ? await officialReady(ctx, officialRef, route, config.officialBaseURL)
-        : await relayReady(ctx, relayRef)
+      const spec = specFor(route)
+      // 端点缺失（relay env 未设）时连 candidate 都构造不出合法目标，直接报不可用。
+      if (spec.baseURL.length === 0) return false
+      return await sideReady(ctx, { ...spec, route, endpoint: `${spec.baseURL}/messages` })
     },
     search: async (request, signal) => await sideFor(request.llmProvider ?? currentRoute(ctx)).search(request, signal),
   })
