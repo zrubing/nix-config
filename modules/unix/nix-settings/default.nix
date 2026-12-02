@@ -14,7 +14,8 @@ let
   # 另外本仓库已经没有消费方了（cliphist-gui 已改回 rustPlatform.buildRustPackage）。
   # 若将来要用，按上游作者的方式「插件与 nix 成对」提供，不要全局写：
   #   nix build .#myPackage --option plugin-files <plugin>/lib/nix/plugins
-  # 参考 nix-config-vps 仓库的 apps.nix-cargo。
+  # 组织内两个仓库目前都没有消费方：nix-config-vps 的 tuic 也已改用上游 release
+  # 二进制，那边的 cargo-nix-plugin 打包链路一并删除了。
 in
 {
   nix = {

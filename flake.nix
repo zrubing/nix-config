@@ -25,8 +25,8 @@
 
     # cargo-nix-plugin input 于 2026-10 移除：它只在全局注入 plugin-files 时有意义，
     # 而全局注入会让任何外来 nix（clan 自带 2.31.5、nixpkgs 的 2.34.9）ABI 崩掉。
-    # 本仓库已无消费方。要恢复 crate 级构建，按上游方式「插件与 nix 成对」使用，
-    # 参考 nix-config-vps 仓库的 apps.nix-cargo。
+    # 本仓库与 nix-config-vps 都已无消费方（后者 tuic 改用上游 release 二进制）。
+    # 要恢复 crate 级构建，按上游方式「插件与 nix 成对」使用。
 
     # deepseek-harness 上游源码，只给 dsh-blackhole 适配器用（esbuild 打
     # pi-blackhole 所需的 workspace 检查，见 plugins/dsh-blackhole/build.nix）。
