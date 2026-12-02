@@ -237,6 +237,7 @@ in
           --nodes-jq ${proxyNodesJq} \
           --tokens ${netPolicyTokensJson} \
           --addresses ${netPolicy.addressTokenFile} \
+          --dump-addresses ${netPolicy.directCidrsArtifact} \
           "''${drop_suffix[@]}" \
           --out /run/mihomo/config.merged.yaml
         # 中间文件里有节点地址明文，用完即删（最终配置在 /run/mihomo/config-with-secret.yaml）。

@@ -164,7 +164,12 @@ let
     jq -f ${proxyNodesJq} --slurpfile addr ${netPolicyAddressPath} ${runtimeDir}/nodes.merged.json \
       > ${runtimeDir}/nodes.json
     # 节点地址并入直连表：退役/新增节点不用再手改密文地址表（litmus 由 check-nodes 提示）。
-    jq '.addresses' ${runtimeDir}/nodes.json > ${runtimeDir}/addresses.json
+    # 写到 net-policy 的固定路径（目录由该模块的 tmpfiles 声明）：v6 白名单只读
+    # 这一份，否则节点 v6 地址会被 TUN 的 9000 规则整类黑洞（见 directCidrsArtifact）。
+    # 权限显式收到 0600：内容含节点地址明文，与 miho 侧 `install -m 0600` 对齐
+    # （直接 `>` 会沿用 0644，且 truncate 不会改已有文件的 mode）。
+    rm -f ${netPolicy.directCidrsArtifact}
+    ( umask 077; jq '.addresses' ${runtimeDir}/nodes.json > ${netPolicy.directCidrsArtifact} )
 
     # ── v6 可用性探测（本机网络，非密文内容）──────────────────────────
     # 探测目标取自节点清单里的 v6 字面量：socks 节点是 127.0.0.1，不会被选中。
@@ -263,7 +268,7 @@ let
     # 0x1c00 命中 cilium 的不改写分支（mark & 0xe00 == 0x800），改写对它是幂等的；
     # 0x1000 是 cilium 未使用的 k8s mark 位，既能和普通 host 流量的 0x0c00 区分，
     # 又不带 identity。
-    jq -s --slurpfile addr ${runtimeDir}/addresses.json '
+    jq -s --slurpfile addr ${netPolicy.directCidrsArtifact} '
       # token 名就是 __NETPOLICY_<密文键>__，去首尾包装即得键，不用维护映射表。
       def np_lines($a):
         . as $t

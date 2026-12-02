@@ -36,7 +36,8 @@ writeShellApplication {
     用法:
       mihomo-render --base <yaml> --extra <yaml> --nodes-raw <json> \
                     --nodes-jq <jq> --tokens <json> --addresses <json> \
-                    [--drop-suffix <suffix>] --out <yaml>
+                    [--drop-suffix <suffix>] [--dump-addresses <json>] \
+                    --out <yaml>
 
     必需参数:
       --base       加密的 base 配置（mihomo 方言 YAML）
@@ -47,6 +48,9 @@ writeShellApplication {
       --addresses  net-policy 的敏感地址表 JSON（token 展开来源）
       --drop-suffix 后缀：proxies 名字以它结尾就从 proxies 与 proxy-groups
                     成员里删掉（本机没有 v6 时传 -v6；默认不删）
+      --dump-addresses 把合并后的地址表（节点 server/server6 已并入）写到这个
+                    路径；net-policy 的 v6 白名单与 token 展开都读这一份，
+                    不再各自重算（默认不写）
       --out        输出文件路径（- 表示 stdout）
 
     环境变量:
@@ -54,7 +58,7 @@ writeShellApplication {
     EOF
     }
 
-    base="" extra="" nodes_raw="" nodes_jq="" tokens="" addresses="" out="" drop_suffix=""
+    base="" extra="" nodes_raw="" nodes_jq="" tokens="" addresses="" out="" drop_suffix="" dump_addresses=""
 
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -65,6 +69,7 @@ writeShellApplication {
         --tokens)    tokens="$2"; shift 2 ;;
         --addresses) addresses="$2"; shift 2 ;;
         --drop-suffix) drop_suffix="$2"; shift 2 ;;
+        --dump-addresses) dump_addresses="$2"; shift 2 ;;
         --out)       out="$2"; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
         *) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
@@ -93,6 +98,13 @@ writeShellApplication {
     jq -f "$nodes_jq" --slurpfile addr "$addresses" "$nodes_raw" > "$workdir/nodes.json"
     jq '.addresses' "$workdir/nodes.json" > "$workdir/addresses.json"
     addresses="$workdir/addresses.json"
+
+    # 合并后的直连表落盘。节点地址（含只存在于节点清单里的 v6 字面量）只有这一份，
+    # net-policy 的 v6 白名单必须读它：读原始密文表等于漏掉整类地址。
+    # 落盘复用同一次推导，不给第二份实现留漂移空间。
+    if [ -n "$dump_addresses" ]; then
+      install -m 0600 "$workdir/addresses.json" "$dump_addresses"
+    fi
 
     # 规则 token 展开。用 jq 而不是 yq：yq-go 不支持 if/then 表达式，而这里
     # 需要「一条字符串变多条」（IP-CIDR / DOMAIN-SUFFIX 一条一个值）。

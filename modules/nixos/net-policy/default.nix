@@ -175,6 +175,7 @@ let
     if mihoEnabled then
       {
         unit = "mihomo.service";
+        prepareUnit = "mihomo-prepare-config.service";
         script = ''
           set -euo pipefail
 
@@ -208,6 +209,7 @@ let
     else if sibEnabled then
       {
         unit = "sib.service";
+        prepareUnit = "sib-prepare-config.service";
         script = ''
           set -euo pipefail
 
@@ -654,6 +656,23 @@ in
       description = "net-policy-addresses 解密后的路径（含 directCidrs / cnCidrs）。";
     };
 
+    # 合并后的直连地址表：密文里的手工条目 + 节点清单里的 server/server6。
+    # 由启用的客户端在 prepare 阶段写出（sib / miho 各一次），消费方是下面那条
+    # v6 白名单规则。
+    #
+    # 为什么不直接读 addressTokenFile：那份只有手工维护的条目，节点地址是运行时
+    # 才由 lib/proxy-nodes.jq 并进去的。读原始表会漏掉「地址只存在于节点清单」
+    # 的一整类目标 —— SSH 目标、监控目标通常就是这一类（2026-12-02：某台机器的
+    # 地址本身是两个 HK 节点的 server，于是被 TUN 的 9000 规则黑洞，ssh 直接
+    # 报 Network is unreachable）。
+    directCidrsArtifact = lib.mkOption {
+      type = lib.types.str;
+      internal = true;
+      readOnly = true;
+      default = "/run/net-policy/addresses.json";
+      description = "客户端 prepare 写出的合并直连地址表（含节点地址）。";
+    };
+
     # 渲染产物：客户端模块直接用，不再自己拼规则。
     sibRules = lib.mkOption {
       type = lib.types.listOf lib.types.attrs;
@@ -682,6 +701,12 @@ in
   };
 
   config = lib.mkIf (clientCheck != null) {
+    # 合并地址表的目录由此处声明：两个客户端只负责往里写文件，不各自造目录
+    # （各写一次会出现 0755 / 0700 两种权限，且路径所有权说不清）。
+    systemd.tmpfiles.rules = [
+      "d ${dirOf cfg.directCidrsArtifact} 0700 root root -"
+    ];
+
     # 敏感地址表。声明在这里而不是在两个客户端里，是因为 sib 与 miho 要读
     # 同一份文件 —— 各声明一次会撞同名 secret 选项。
     age.secrets."net-policy-addresses" = {
@@ -693,16 +718,26 @@ in
     # miho 的 tun 开了 strict-route 且没有 inet6-address 时，会加一条
     # `ip -6 rule ... unreachable`（优先级 9000）挡住整机 v6，防泄漏。
     # 这条规则排在 main 前面，`tun.route-exclude-address` 管不到它——
-    # 结果是清单里的 v6 服务器地址（SSH、监控）全被黑洞。
+    # 结果是直连清单里的 v6 服务器地址（SSH、监控）全被黑洞。
     #
-    # 这里把 directCidrs 里的 v6 条目镜像成优先级 8999 的 lookup main 规则：
+    # 这里把合并地址表里的 v6 条目镜像成优先级 8999 的 lookup main 规则：
     # 只放行清单内的地址，其余 v6 仍然被 9000 挡住，防泄漏不受影响。
-    # 地址从解密后的 addressTokenFile 读，公开仓库里不出现明文。
+    #
+    # 数据源必须是 directCidrsArtifact（手工条目 + 节点地址），不是原始密文表：
+    # 后者没有节点地址，会让「本身就是代理节点的机器」整台不可达。
     systemd.services.net-policy-v6-bypass = {
       description = "Keep direct IPv6 destinations routable outside the TUN";
       wantedBy = [ "multi-user.target" ];
-      wants = [ clientCheck.unit ];
-      after = [ clientCheck.unit ];
+      # 依赖 prepare 单元：合并地址表由它写出，只依赖客户端单元在「只重部署
+      # prepare」时会读到旧文件或缺失文件。
+      wants = [
+        clientCheck.unit
+        clientCheck.prepareUnit
+      ];
+      after = [
+        clientCheck.unit
+        clientCheck.prepareUnit
+      ];
       # 客户端重启会重建它自己的规则（含 9000），这里跟着重建一次。
       partOf = [ clientCheck.unit ];
       path = with pkgs; [
@@ -716,14 +751,20 @@ in
       };
       script = ''
         set -eu
+        # 缺失即失败，不退化成「空清单也算通过」的假绿。
+        src=${cfg.directCidrsArtifact}
+        if [ ! -s "$src" ]; then
+          echo "net-policy: 合并地址表 $src 不存在（客户端 prepare 没写出它？）" >&2
+          exit 1
+        fi
         while ip -6 rule del priority 8999 2>/dev/null; do :; done
-        jq -r '.directCidrs[] | select(test(":"))' ${cfg.addressTokenFile} |
+        jq -r '.directCidrs[] | select(test(":"))' "$src" |
           while read -r cidr; do
             ip -6 rule add to "$cidr" lookup main priority 8999
           done
         # 自检：少一条就让单元变红，别静默留下一个黑洞地址。
         missing=0
-        for cidr in $(jq -r '.directCidrs[] | select(test(":"))' ${cfg.addressTokenFile}); do
+        for cidr in $(jq -r '.directCidrs[] | select(test(":"))' "$src"); do
           # ip 对 /128 会省略前缀，比较前先归一化。
           probe="''${cidr%/128}"
           ip -6 rule show | grep -qF "to $probe " || { echo "缺少 8999 规则：$cidr" >&2; missing=1; }
