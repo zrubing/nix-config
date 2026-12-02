@@ -426,7 +426,7 @@ index 511ee21..5ac2a21 100644
  /**
   * dsh-tui plugin configuration: session attachment, model route, working
 diff --git a/src/dsh-adapter/plugin.ts b/src/dsh-adapter/plugin.ts
-index e7ad25a..f9d064e 100644
+index e7ad25a..a1b2449 100644
 --- a/src/dsh-adapter/plugin.ts
 +++ b/src/dsh-adapter/plugin.ts
 @@ -58,6 +58,7 @@ import { migratePresetPref, presetOverrideFromEnv, readPresetPref } from '../pre
@@ -437,20 +437,38 @@ index e7ad25a..f9d064e 100644
  import { ensurePackagedPresets } from './packaged-presets.js'
  import { registerBundledPresets } from './bundled-presets.js'
  import { ensureLegacySessionEventTypes, snapshotLiveSessionEvents } from './compat/index.js'
-@@ -1499,7 +1500,11 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
+@@ -1132,6 +1133,10 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
+   // needs DSH's services runs later, in `attachDsh`.
+   const entrySlot = runtimeOptions.entrySlot
+   const dshInEntry = entrySlot?.dsh === true
++  // A remote entry relays to a running host. Its questions arrive through the
++  // connection's Host waterfall, not from a local DSH composition.
++  const remoteUrl = process.env.DSH_TUI_REMOTE_URL?.trim() || undefined
++  const remoteMode = remoteUrl !== undefined
+
+   // Modern hosts own a declarative registry; old hosts discover directories.
+   // A modern bundle failure must not silently fall back to obsolete files.
+@@ -1328,7 +1333,7 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
+     }
+     return { registration, notice }
+   }
+-  const questionSeams = dshInEntry ? undefined : mountDshQuestionSeams(ctx)
++  const questionSeams = dshInEntry || remoteMode ? undefined : mountDshQuestionSeams(ctx)
+   let questionSeatNotice: string | undefined = questionSeams?.notice
+
+   // Child-process stderr guard (issue #17): MCP servers spawned with an
+@@ -1499,7 +1504,9 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
    const configuredBackend = parseBackendChoice(config.backend)
    const rememberedBackend = readKernelPrefs().backend
    const entryKernel = runtimeOptions.entryKernel
 -  const backendChoice: KernelBackendId = entryKernel ?? (dshInEntry ? DSH_BACKEND_ID : resolveRememberedBackend({
-+  /** `--remote`/DSH_TUI_REMOTE_URL: a relay over a running host, not a kernel. */
-+  const remoteUrl = process.env.DSH_TUI_REMOTE_URL?.trim()
-+  const backendChoice: KernelBackendId = remoteUrl !== undefined && remoteUrl !== ''
++  const backendChoice: KernelBackendId = remoteMode
 +    ? DSH_BACKEND_ID
 +    : entryKernel ?? (dshInEntry ? DSH_BACKEND_ID : resolveRememberedBackend({
      ...(handoffBackend === undefined ? {} : { handoff: handoffBackend }),
      configured: configuredBackend,
      envRaw: rawBackend,
-@@ -1601,16 +1606,28 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
+@@ -1601,16 +1608,28 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
    // in /kernel is then one Enter away from installing what is missing.
    // Explicit choices (flag/Config/handoff) and explicit resume targets keep
    // the hard failure: silently swapping what the user named would be worse.
@@ -468,10 +486,10 @@ index e7ad25a..f9d064e 100644
    let backendFallbackNotice: string | undefined
    const deferBackendOpen = runtimeOptions.deferBackendOpen === true
 -  if (deferBackendOpen && backendChoice === 'dsh' && !dshInEntry) {
-+  if (deferBackendOpen && backendChoice === 'dsh' && !dshInEntry && (remoteUrl === undefined || remoteUrl === '')) {
++  if (deferBackendOpen && backendChoice === 'dsh' && !dshInEntry && !remoteMode) {
      throw new Error('dsh-tui: the standalone entry cannot host the DSH kernel; start it through the profile launcher')
    }
-+  if (remoteUrl !== undefined && remoteUrl !== '') {
++  if (remoteUrl !== undefined) {
 +    backendStart = await openRemoteStartup(ctx, {
 +      url: remoteUrl,
 +      cwd: sessionCwd,
@@ -481,16 +499,16 @@ index e7ad25a..f9d064e 100644
    /** The in-process DSH kernel's startup session: settled by `attachDsh`
     *  (the profile's dsh-tui row) or by a failed composition. */
    let settleDshStartup: { resolve(startup: ChannelStartup): void; reject(error: unknown): void } | undefined
-@@ -1626,7 +1643,7 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
+@@ -1626,7 +1645,7 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
    // A boot that fails before the channel holds the startup must not leak an
    // unhandled rejection.
    dshStartup?.catch(() => undefined)
 -  if (backendChoice !== 'dsh') {
-+  if (backendChoice !== 'dsh' && (remoteUrl === undefined || remoteUrl === '')) {
++  if (backendChoice !== 'dsh' && !remoteMode) {
      try {
        const startupInput = {
          cwd: sessionCwd,
-@@ -1816,7 +1833,9 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
+@@ -1816,7 +1835,9 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
      settingsService: tuiSettings,
      // The backend reports its model with its first turn (`system/init`);
      // until then the status line names the backend.
@@ -501,7 +519,7 @@ index e7ad25a..f9d064e 100644
      ...(backendStart === undefined || backendPermissions === undefined ? {} : {
        backendLabel: backendStart.label,
        openSession: backendStart.open,
-@@ -1859,7 +1878,7 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
+@@ -1859,7 +1880,7 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
      // sessions record sessionCwd at creation, so both agree there.
      // A resumed backend session runs where it was recorded.
      cwd: backendStart?.session.cwd ?? agent?.session.header.cwd ?? sessionCwd,

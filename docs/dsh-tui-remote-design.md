@@ -1451,3 +1451,18 @@ mode failed · remote: the Host did not confirm permission preset "danger-full-a
    2015 ms 超时。
 4. `home-manager switch --flake .#jojo` 已装（generation 35 → `dsh-tui-remote-0.20.0`）。
    `/etc/profiles/per-user` 下的副本要等下一次 `nixos-rebuild switch` 才换。
+
+### 43.5 宿主升级到 0.2.3-alpha.2 后的远程启动回归
+
+1. 现场：`dsh-tui-remote --model deepseek-relay/deepseek-flash:max` 在
+   `new UserQuestionService(...)` 处崩溃，`ctx.root` 为 `undefined`。
+2. 根因：宿主已用 Cordis `4.2.0-alpha.1`，根上下文只保留符号键；v0.20.0
+   自带的本地 `dsh-user-questions@0.2.2-rc.2` 仍读取旧的 `ctx.root`。远程入口
+   在连接 Typert 之前先走了一遍本地问题 seam，因而把两类互不相关的运行时拼在
+   了一起。
+3. 修法：`apply()` 早期只解析一次 `DSH_TUI_REMOTE_URL` 得到 `remoteMode`；远程
+   模式跳过本地 `UserQuestionService` / `toolAskUser`，问题应答继续由
+   `remote/approvals.ts` 与 `remote/session.ts` 的 Host waterfall 负责。
+4. 验证：完整 Nix 构建通过；契约自检 22/22；`approval-check` 的审批与提问回环
+   均通过；安装后的原始 `--model` 命令可进入 TUI；NixOS generation 2194 已把
+   `/etc/profiles/per-user/jojo/bin/dsh-tui-remote` 切到新 wrapper。
