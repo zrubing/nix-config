@@ -33,7 +33,7 @@
 #
 # ── 前置条件：cilium 必须关掉 bpf host routing ─────────────────────────
 # 否则 pod 的包在 cilium 的 BPF 程序里就被转发出去，根本到不了 netfilter，
-# 本规则的计数器永远是 0。声明在另一仓 system-manager-example-net 的
+# 本规则的计数器永远是 0。声明在另一仓 system-manager-<org>-net 的
 # kubenix/build-node-egress.nix（CiliumNodeConfig `enable-host-legacy-routing=true`）。
 #
 # ── 没有 DNS 那一腿，UDP 也不在本规则里 ────────────────────────────────
@@ -207,7 +207,7 @@ in
       # 这里**故意不**断言「capture 端口 == listenPort」：两个客户端都直接读同一个
       # listenPort 选项去配置监听，相等是构造出来的，那样的断言恒真（= 没有闸门）。
       # 「客户端真的在那个端口上监听」只能看运行态：`nix run .#pod-egress-check` 的
-      # transparent 判据（在跨仓的 system-manager-example-net 里）。
+      # transparent 判据（在跨仓的 system-manager-<org>-net 里）。
       {
         # 物种：dnatTarget 漏配（null 会被插值成字符串 "null" 或让规则无法求值）。
         assertion = !cfg.enable || cfg.dnatTarget != null;

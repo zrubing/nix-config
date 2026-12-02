@@ -14,7 +14,7 @@ let
 
   # 本机在集群 ET 网络（sg-prod）里的地址 = kubelet 的 --node-ip。
   # 两个消费者必须同值：kubelet 注册用的节点地址、pod 出网捕获的 DNAT 目标
-  # （见 example.sib.podEgress）。只在这里写一次。
+  # （见 <namespace>.sib.podEgress）。只在这里写一次。
   nodeIp = "10.144.150.3";
 
   # 临时开关：true = jojo 免密码 sudo（规则与 nova13 一致），false = 回到 GUI askpass。
