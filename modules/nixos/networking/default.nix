@@ -100,6 +100,7 @@
     #     0 个 DNS 包），下面这个 DNS 完全不参与；
     #   · 代理停掉：`~.` 消失，resolved 落到「default-route link 的 DNS + 这里的 DNS」。
     #
+    # `~.` 由客户端自己写（sib）或 mihomo-dns-owner 补写（miho）；这一层只兜代理停掉的窗口。
     # 所以这里必须是「加密 + 能解析国内域名」的服务器 —— 两个都是硬要求：
     #   · 明文：查询内容直接交给 ISP；
     #   · 断掉：代理挂的时候国内网站全部解析失败。
@@ -107,16 +108,21 @@
     #
     # DNSOverTLS 必须是 opportunistic：`IP#hostname` 语法只在 DoT 开启时才生效，
     # 默认的 `no` 会让它静默退化成明文 53。用 opportunistic 而不是 yes，是因为
-    # sing-box 的 tun DNS（172.19.0.2）没有 hostname，不该被强制 DoT。
+    # 代理 tun 的 DNS（172.19.0.2）没有 hostname，不该被强制 DoT。
     #
+    # 代理在跑时这条上游不参与，opportunistic 的实际暴露面只有「代理也停了」的窗口。
     # 代理模块（sib/miho）不再声明 DNS：它们接管查询靠的是 tun 的 routing domain，
     # 写 `DNS = [ "127.0.0.1" ]` 既从不起作用，又会在代理挂掉时拦住下面这层兜底。
-    # dae 例外 —— 它不监听 :53，靠截获出网查询，由自己声明明文上游。
+    # dae 也例外 —— 它不监听 :53，靠截获出网查询，由自己声明明文上游。
+    # mihomo 的 DNS 在 127.0.0.1，但全局上游不能指过去：FallbackDNS 不是故障转移（man resolved.conf）。
     services.resolved = {
       enable = true;
       settings.Resolve = {
         DNSSEC = false;
         DNSOverTLS = "opportunistic";
+        # 组播不进路由表、TUN 盖不住；"resolve" 只关「应答自己」，保留「解析别人」。
+        LLMNR = "resolve";
+        MulticastDNS = "resolve";
         DNS = lib.mkDefault [
           "223.5.5.5#dns.alidns.com"
           "223.6.6.6#dns.alidns.com"
@@ -166,6 +172,12 @@
     networking.networkmanager.enable = true;
     networking.networkmanager.dns = lib.mkForce "none";
     networking.dhcpcd.enable = false;
+
+    # 同一类暴露：DHCP option 12 也把设备名写进租约，写在 NM 的 [connection] 默认段。
+    networking.networkmanager.settings.connection = {
+      "ipv4.dhcp-send-hostname" = false;
+      "ipv6.dhcp-send-hostname" = false;
+    };
 
     # 2. wlp1s0 继续 DHCP 拿地址。
     # DNS 由上面的 dispatcher 覆盖成加密上游 —— DHCP 给的 DNS 只是「拿到但不使用」，

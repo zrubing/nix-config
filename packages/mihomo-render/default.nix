@@ -134,6 +134,7 @@ writeShellApplication {
         map(if test("^__NETPOLICY_") then np_lines($addr) else . end);
       { fake_ip_filter: (.dnsDirect | np_expand($a[0])),
         route_exclude: (.tunnelExclude | np_expand($a[0])),
+        real_address_geosites: [ (.realAddressGeosites // [])[] | "geosite:\(.)" ],
         dns_extra: (if .fakeip6 != null then { "fake-ip-range6": .fakeip6 } else {} end),
         listener_extra:
           (if .forcedProxy != null
@@ -157,6 +158,33 @@ writeShellApplication {
         | .dns = ((.dns // {}) * \$np.dns_extra)
         | .listeners = ((.listeners // []) + \$np.listener_extra))
     " > "$workdir/out.yaml"
+
+    # fake-ip-filter 只说「要真实地址」，nameserver-policy 才说「谁给」；上游取 base 的 direct-nameserver。
+    yq -o=json "$workdir/out.yaml" > "$workdir/out.dns.json"
+    jq --slurpfile np "$workdir/net-policy.json" '
+      def is_ip_literal:
+        (type == "string")
+        and (test("^[0-9]+(\\.[0-9]+){3}(/[0-9]{1,3})?$")
+             or test("^[0-9a-fA-F:]*:[0-9a-fA-F:.]*(/[0-9]{1,3})?$"));
+      ((.dns // {})["direct-nameserver"] // null) as $dn_raw
+      | (if ($dn_raw | type) == "array" then $dn_raw[0] else $dn_raw end) as $ns
+      | ($np[0].real_address_geosites // []) as $geo
+      | ($np[0].fake_ip_filter // []) as $direct
+      | if ($geo | length) > 0 and $ns == null then
+          error("base 缺 dns.direct-nameserver：必须真实解析的域名没有可用的直连上游")
+        else . end
+      | .dns = (
+          (.dns // {})
+          | .["fake-ip-filter"] = (((.["fake-ip-filter"] // []) + $geo) | unique)
+          # 排除项里的 IP/CIDR 不是域名，不能当这张表的键。
+          | .["nameserver-policy"] = (
+              (.["nameserver-policy"] // {})
+              + ((($geo + ($direct | map(select(is_ip_literal | not)))) | unique)
+                 | map({ (.): $ns }) | add // {})
+            )
+        )
+    ' "$workdir/out.dns.json" > "$workdir/out.dns.patched.json"
+    yq -P "$workdir/out.dns.patched.json" > "$workdir/out.yaml"
 
     # 按后缀剔除节点（本机没有可用 v6 时用）。
     # 用 jq 而不是 yq：这份 yq 构建不支持 if/then（仓库里另有注释记过同一坑），

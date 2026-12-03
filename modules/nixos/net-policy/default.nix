@@ -133,27 +133,21 @@ let
       throw "net-policy: 未知 match ${r.match}";
 
   # 只有一条「生效中的客户端」需要核对；两个都没开（例如临时停机维护）就不建这个单元。
-  # 运行时断言：代理 tun 的 DNS 必须是本机或私网地址。
+  # 运行时断言：存在带 `~.` 的接口，且它的 DNS 是本机/私网地址。
   #
   # 背景（2026-10-27）：resolved-dns-no-plaintext 的 dispatcher 对任何接口
   # 一律覆盖，把 sing-box 自己宣告的 tun DNS（172.19.0.2）改成了公网 DoT。
   # 后果是 fakeip 完全失效：域名解析成真实 IP，命中「非内网 → 直连」规则，
   # 本该走代理的流量变成直连超时。当时日志里没有任何错误，只有超时。
   #
-  # 这里验「结果」而不是「脚本有没有写对判据」：任何带 ~. 路由域的接口
-  # （= 代理接管了全部解析）它的 DNS 必须是代理自己的（私网/回环）。
-  # 公网地址就说明被外部覆盖了。
-  #
-  # 为什么这是代理的正当领地而非「被抢走的系统 DNS」：sing-box 从 1.13.2 起
-  # （issue #3878，至今 open）就在 TUN 起来后主动写 systemd-resolved 的 per-link
-  # DNS 并加 `~.` 域，这是 fakeip 生效的前提（查询必须真的进 sing-box）。
-  # 官方给的唯一控制点是tun.dns_mode；我们需要 hijack，所以不能让外部改走它。
+  # fakeip 是本地生成的地址，只有客户端自己是它的 owner，所以这不是「被抢走的系统 DNS」。
   # 参考：https://github.com/SagerNet/sing-box/issues/3878
   tunDnsCheck = ''
+    found=0
     for iface in /sys/class/net/*; do
       dev=''${iface##*/}
       case "$(${pkgs.systemd}/bin/resolvectl domain "$dev" 2>/dev/null)" in
-        *"~."*) ;;
+        *"~."*) found=1 ;;
         *) continue ;;
       esac
       dns="$(${pkgs.systemd}/bin/resolvectl dns "$dev" 2>/dev/null | sed -E 's/^[^:]+: *//')"
@@ -169,13 +163,26 @@ let
         esac
       done
     done
+
+    if [ "$found" = 0 ]; then
+      echo "net-policy: 没有任何接口声明 ~. 路由域 —— 代理在跑，却没接管系统 DNS" >&2
+      echo "net-policy: 后果：查询走物理网卡的 DoT 上游，fakeip 失效、域名规则只能靠嗅探兜、查询内容对国内递归可见" >&2
+      echo "net-policy: 建立者是 sib（tun.dns_mode=native/hijack）或 mihomo-dns-owner.service，先看对应单元是否起来" >&2
+      bad=1
+    fi
   '';
+
+  # 同一件事的两种方言拼写，直接插进下面的断言脚本。
+  realAddressGeositesMiho = map (g: "geosite:${g}") (lib.attrNames cfg.dnsRealAddressGeosites);
+  realAddressGeositesSib = lib.attrValues cfg.dnsRealAddressGeosites;
 
   clientCheck =
     if mihoEnabled then
       {
         unit = "mihomo.service";
         prepareUnit = "mihomo-prepare-config.service";
+        # mihomo 不写 per-link 配置，靠这个单元补；自检要排在它之后。
+        dnsOwnerUnit = "mihomo-dns-owner.service";
         script = ''
           set -euo pipefail
 
@@ -200,6 +207,16 @@ let
           for a in $addrs; do
             jq -e --arg a "$a" 'index($a) != null' <<<"$excl" >/dev/null \
               || { echo "net-policy: miho 的 tun.route-exclude-address 缺 $a" >&2; bad=1; }
+          done
+
+          # fake-ip-filter 只说「要真实地址」，nameserver-policy 才说「谁给」。
+          flt="$(yq -o=json -I=0 '(.dns["fake-ip-filter"] // [])' "$cfg")"
+          pol="$(yq -o=json -I=0 '(.dns["nameserver-policy"] // {})' "$cfg")"
+          for g in ${lib.concatStringsSep " " realAddressGeositesMiho}; do
+            jq -e --arg k "$g" 'index($k) != null' <<<"$flt" >/dev/null \
+              || { echo "net-policy: miho 的 dns.fake-ip-filter 缺 $g" >&2; bad=1; }
+            jq -e --arg k "$g" 'has($k)' <<<"$pol" >/dev/null \
+              || { echo "net-policy: miho 的 dns.nameserver-policy 缺 $g —— 这个域名要真实地址，真实地址却只能经代理拿到" >&2; bad=1; }
           done
 
           ${tunDnsCheck}
@@ -238,12 +255,26 @@ let
               || { echo "net-policy: sib 的 tun.route_exclude_address 缺 $a" >&2; bad=1; }
           done
 
+          # 同一条不变量：dns.rules 必须有指向 dns-direct 的 rule_set 覆盖这些类目。
+          for g in ${lib.concatStringsSep " " realAddressGeositesSib}; do
+            jq -e --arg s "$g" '
+              [ .dns.rules[]
+                | select((.server // "") == "dns-direct")
+                | (.rule_set // [])[] ]
+              | index($s) != null' "$cfg" >/dev/null \
+              || { echo "net-policy: sib 的 dns.rules 缺 $g → dns-direct —— 这个域名要真实地址，真实地址却只能经代理拿到" >&2; bad=1; }
+          done
+
           ${tunDnsCheck}
           exit $bad
         '';
       }
     else
       null;
+
+  # 建立 DNS 所有权的单元（可能没有：sib 由 sing-box 自己写）。
+  dnsOwnerUnit =
+    if clientCheck == null then null else (clientCheck.dnsOwnerUnit or null);
 in
 {
   options.${namespace}.netPolicy = {
@@ -603,6 +634,20 @@ in
       description = "fakeip 的 IPv6 段；null 表示应用侧不使用 IPv6。";
     };
 
+    # fakeip 排除表里的域名必须能不经代理解析；两家类目名不同，所以要显式映射。
+    dnsRealAddressGeosites = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = {
+        "private" = "geosite-private";
+        "category-ntp" = "geosite-ntp";
+      };
+      description = ''
+        必须拿到真实地址、因而必须能不经代理解析的 geosite 类目
+        （键 = mihomo 侧 `geosite:` 后的名字，值 = sing-box rule_set 标签）。
+        每个类目都会同时进入 fakeip 排除表与直连解析策略。
+      '';
+    };
+
     # 敏感地址的占位符与解密后路径。客户端 prepare 用它们把 render 出来
     # 的 token 展开成真实 CIDR。从这里取而不是在客户端里硬编码 token 名，
     # 否则改一个字符串要在 4 处同步。
@@ -778,8 +823,9 @@ in
       wantedBy = [ "multi-user.target" ];
       # wants/after 而不是 requires：客户端起不来时不连累这个单元变红，
       # 它自己会因为配置文件不存在而失败（错误信息更直接）。
-      wants = [ clientCheck.unit ];
-      after = [ clientCheck.unit ];
+      # dnsOwnerUnit 建立 `~.`，抢在它前面跑会把「还没接管」误判成缺作用域。
+      wants = [ clientCheck.unit ] ++ lib.optional (dnsOwnerUnit != null) dnsOwnerUnit;
+      after = [ clientCheck.unit ] ++ lib.optional (dnsOwnerUnit != null) dnsOwnerUnit;
       path = with pkgs; [
         coreutils
         jq

@@ -21,6 +21,9 @@ let
   netPolicy = config.${namespace}.netPolicy;
   policyAddresses = netPolicy.bypassProxyAddresses;
 
+  # mihomo 的 TUN 接口名，唯一声明点。
+  tunDevice = "Meta";
+
   # pod 出网捕获（可选）。nft 规则、DNAT 目标与固定端口住在
   # modules/nixos/pod-egress —— 那条规则与客户端无关，留在客户端模块里会让
   # 「切客户端」把规则一起带走（2026-10-28 在 sib 上实测过这个静默失效）。
@@ -56,6 +59,7 @@ let
       ++ (cfg.extraConfig.rules or [ ])
       ++ [ "MATCH,${netPolicy.final}" ];
     tun = (cfg.extraConfig.tun or { }) // {
+      device = tunDevice;
       route-exclude-address = lib.unique (
         policyAddresses ++ (cfg.extraConfig.tun.route-exclude-address or [ ])
       );
@@ -73,7 +77,7 @@ let
   mihomoRender = pkgs.callPackage ../../../packages/mihomo-render { };
 
   # 代理入口的两条不变量（同为 token，prepare 阶段从密文展开，与 sib 同源）：
-  #   dnsDirect     → dns.fake-ip-filter（mihomo 默认 blacklist：列进去的域名不走 fake-ip）
+  #   dnsDirect     → dns.fake-ip-filter + dns.nameserver-policy（真实地址，且不经代理解析）
   #   tunnelExclude → tun.route-exclude-address（连服务器本身不进 TUN）
   #
   # 已验证（2026-10-26 ~ 27，nova13 实际跑 mihomo 期间核对过）：
@@ -86,6 +90,8 @@ let
   netPolicyTokensJson = (pkgs.formats.json { }).generate "miho-net-policy-tokens.json" {
     dnsDirect = netPolicy.dnsDirectDomainTokens;
     tunnelExclude = netPolicy.tunnelExcludeTokens;
+    # 必须真实解析的 geosite 类目（mihomo 名，前缀由渲染器加）。
+    realAddressGeosites = lib.attrNames netPolicy.dnsRealAddressGeosites;
     # null = 关闭 fakeip v6（不写 fake-ip-range6）
     fakeip6 = netPolicy.fakeipInet6Range;
     # 旁路 socks 端口：固定出站、不看 rules。null = 不开监听。
@@ -291,6 +297,76 @@ in
         AmbientCapabilities = lib.mkForce "CAP_NET_ADMIN CAP_NET_BIND_SERVICE";
         CapabilityBoundingSet = lib.mkForce "CAP_NET_ADMIN CAP_NET_BIND_SERVICE";
       };
+    };
+
+    # mihomo 不会写 resolved 的 per-link DNS（sing-box 会），这个单元补那一步。
+    systemd.services.mihomo-dns-owner = {
+      description = "Hand mihomo the system resolver's default route (resolved per-link DNS)";
+      wantedBy = [ "multi-user.target" ];
+      # resolved 重启会丢掉全部 per-link 状态，tun 重建也会 —— 两种都要重跑。
+      after = [
+        "mihomo.service"
+        "systemd-resolved.service"
+      ];
+      partOf = [
+        "mihomo.service"
+        "systemd-resolved.service"
+      ];
+      path = with pkgs; [
+        coreutils
+        gnugrep
+        iproute2
+        systemd
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        set -u
+        dev=${tunDevice}
+
+        # 进程起来 ≠ tun 已建好。
+        i=0
+        while [ "$i" -lt 20 ]; do
+          [ -d "/sys/class/net/$dev" ] && break
+          i=$((i + 1))
+          sleep 1
+        done
+        if [ ! -d "/sys/class/net/$dev" ]; then
+          echo "mihomo-dns-owner: $dev 20s 内没出现（tun 没起来？）" >&2
+          exit 1
+        fi
+
+        # 再等 DNS 监听就绪（ciphertext 里的 dns.listen，实测 127.0.0.1:53）。
+        ready=0
+        i=0
+        while [ "$i" -lt 20 ]; do
+          if ss -lunH 2>/dev/null | grep -qE '127\.0\.0\.1:53[[:space:]]'; then
+            ready=1
+            break
+          fi
+          i=$((i + 1))
+          sleep 1
+        done
+        if [ "$ready" != 1 ]; then
+          echo "mihomo-dns-owner: 127.0.0.1:53 20s 内没有监听，保持 resolved 现有上游" >&2
+          exit 1
+        fi
+
+        resolvectl dns "$dev" 127.0.0.1
+        resolvectl domain "$dev" '~.'
+
+        # 验结果，不验文本：resolved 不认这条作用域就等于没做。
+        if ! resolvectl domain "$dev" | grep -q '~\.'; then
+          echo "mihomo-dns-owner: $dev 上没有挂上 ~. 路由域" >&2
+          exit 1
+        fi
+        if ! resolvectl dns "$dev" | grep -q '127\.0\.0\.1'; then
+          echo "mihomo-dns-owner: $dev 的 DNS 不是 127.0.0.1" >&2
+          exit 1
+        fi
+      '';
     };
     })
   ];

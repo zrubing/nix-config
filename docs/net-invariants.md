@@ -21,6 +21,7 @@ NTP 直连规则只有 miho 有。靠纪律对齐三份配置不现实，只能�
 | 代理入口域名走真实解析 | `dnsDirectDomainTokens`（token，值在密文） | 见「代理入口的两条闸门」 |
 | 代理服务器地址不进 TUN | `tunnelExcludeTokens`（token，值在密文） | 同上 |
 | tun 的 DNS 归创建者 | `resolved-dns-no-plaintext` 跳过带 `~.` 路由域的接口 | 代理 tun 接管了全部解析，它的 DNS 必须由它自己提供。被外部改成公网 DNS → 查询不进代理 → fakeip 失效 → 域名答真实 IP → 命中「非内网 → 直连」→ 超时。2026-10-27 实测 |
+| 代理在跑就必须拥有系统 DNS | `net-policy-check` 断言：存在带 `~.` 的作用域，且其 DNS 是回环/私网 | 没有 `~.` 时 resolved 走物理网卡的 DoT 上游：fakeip 用不上、域名规则只能靠嗅探兜、查询内容对国内递归可见。sib 由 `tun.dns_mode=native/hijack` 建立，miho 由 `mihomo-dns-owner.service` 补写 |
 
 具体值见 `modules/nixos/net-policy/default.nix`（不在文档里重复，避免第二份真相）。
 
@@ -72,7 +73,7 @@ timedatectl timesync-status           # Delay 应为几十毫秒、server 为境
 
 | 闸门 | 声明 | 作用 |
 |---|---|---|
-| 入口域名真实解析 | `dnsDirectDomainTokens` | 这些域名走真实上游，不被 fakeip 改写 |
+| 入口域名真实解析 | `dnsDirectDomainTokens` | 这些域名走真实上游，不被 fakeip 改写；同时写进直连解析策略 |
 | 服务器地址不进 TUN | `tunnelExcludeTokens` | 目标地址在 nfqueue 阶段就被放行 |
 
 - 只关第一条：客户端拿到真实地址后，目标变成 IP 字面量，域名规则匹配不到，
@@ -89,6 +90,54 @@ timedatectl timesync-status           # Delay 应为几十毫秒、server 为境
 inbound 日志。
 
 正确验收：看客户端日志里还出不出现这些目标的 `inbound connection`。
+
+## 真实地址的归属：排除表与解析策略是一对
+
+fakeip 只把「查询」本地化了，没有把「真实地址」本地化。一个域名一旦被排除在
+fakeip 之外（`fake-ip-filter`），客户端就必须真的去问上游 —— 而默认上游
+`nameserver` 是经代理的。于是「要真实地址」这件事反过来绑到了节点上：节点全挂，
+这类域名就解析不出来。
+
+必须拿到真实地址的只有三类，`dnsRealAddressGeosites` 与 `dnsDirectDomainTokens`
+覆盖它们：
+
+| 类别 | mihomo（`geosite:` 后的名字） | sing-box（rule_set 标签） |
+|---|---|---|
+| 内网域名 | `private` | `geosite-private` |
+| 校时域名 | `category-ntp` | `geosite-ntp` |
+
+多数类目恰好是「sing-box 侧 = `geosite-` + mihomo 名」，但 `category-ntp` 是例外：
+它在 sing-box 侧叫 `geosite-ntp`。按前缀机械拼接，sib 侧会去检查一个不存在的标签，
+而这类断言「通过」得毫无意义 —— 它验证的是「一个不存在的名字不在不存在的规则里」。
+所以映射写成显式声明（`dnsRealAddressGeosites` 是 attrset，键是 mihomo 名、
+值是 sing-box 标签），不做字符串拼接。
+
+为什么必须真实地址：
+
+| 类别 | 后果 |
+|---|---|
+| 内网域名 | 192.168 之类被改写成 198.18.x 之后直连失效 |
+| 校时域名 | 解析失败 → 时钟漂移 → TLS 证书校验报错，报错点离原因很远 |
+| 代理入口域名（`dnsDirectDomainTokens`） | 见上一节：鸡生蛋 |
+
+两种方言的落点：
+
+| 客户端 | 排除假地址 | 指定真实地址的解析者 |
+|---|---|---|
+| miho | `dns.fake-ip-filter` | `dns.nameserver-policy` → `dns.direct-nameserver[0]` |
+| sib | fakeip server 的 `filter` | `dns.rules` 里 `rule_set → dns-direct` |
+
+`mihomo-render` 把两者绑在一次展开里，**并覆盖密文的同名条目**：这几个域名的
+解析上游由 net-policy 决定；密文里换一种同名 DoH 的写法，只会让「是否真的直连」
+变成两次人工核对。直连上游直接取 base 已有的 `direct-nameserver`，不另立第二份
+地址 —— 那条上游本来就是「直连出站解析真实 IP」用的，语义一致。
+
+`net-policy-check` 对两种方言都断言这一对同时存在。只断言其中一个，等于只检查了
+「要真实地址」，没检查「谁给」—— 这正是这条不变量过去漂掉的方式。
+
+实测（2026-12-03）：zen14 的 `ntp.aliyun.com` 真实解析走 `1.1.1.1:443`，出站链
+经过节点；同一天 nova13 的 sib 密文里有 `geosite-private/ntp → dns-direct`。
+同一个不变量，一台机器有一台没有 —— 这就是把它搬进 net-policy 的原因。
 
 ## 地址族与协议：候选集，不是动态切换
 
@@ -155,35 +204,52 @@ resolved 把两个资源分给了两层，两层不能互相覆盖：
 | 接口 | DNS 所有者 | 值 | 失守后 |
 |---|---|---|---|
 | 物理网卡（wlp1s0） | `resolved-dns-no-plaintext` | 阿里 DoT（`223.5.5.5#dns.alidns.com`） | 代理停机时回落 DHCP DNS，明文泄露 |
-| 代理 tun（singtun0 / Meta） | 代理自己 | sing-box 推导 `172.19.0.2` + `~.` 路 | fakeip 失效，本该走代理的流量变直连超时 |
+| 代理 tun（singtun0 / Meta） | 代理自己 | sib：sing-box 推导 `172.19.0.2` + `~.`；miho：`127.0.0.1` + `~.`（`mihomo-dns-owner` 写入） | fakeip 失效，本该走代理的流量变直连超时 |
 
 **为什么不能合并成一套**：两者的语义相反。物理网卡的 DNS 是「没人管的时候用我」，
 所以必须是加密的公共上游；代理 tun 的 DNS 是「所有查询都问我」，所以必须指向代理
 自己。把后者改成前者，就等于把 fakeip 摘掉而保留了 TUN 路由——最难查的一种组合：
 解析成功、连接建立、但方向错了。
 
-**sing-box 侧的依据**：从 1.13.2 起（issue #3878，至今 open）它会在 TUN 起来后主动写
-systemd-resolved 的 per-link DNS（推导 tun 地址的下一个 IP）并加 `~.` 域。这是 fakeip
-生效的前提，不是副作用；官方唯一的控制点是 `tun.dns_mode`，而我们需要 `hijack`。
-社区里多数抱怨是反方向的（嫌它抢走系统 DNS），所以不要指望上游改。
+**为什么不用改全局上游来实现**：`FallbackDNS` 只在「没有任何其它上游信息」时生效
+（`man 5 resolved.conf`），它**不是故障转移**。把 `DNS=` 全局改成 `127.0.0.1`，代理
+一停就变成「没有 DNS」，而不是「回落阿里 DoT」。要拿到条件切换，只能用链路作用域：
+`~.` 在 → 代理拥有全部解析；tun 消失 → 作用域消失 → 落回物理网卡。
+
+**谁负责写 `~.`**：
+
+| 客户端 | 机制 |
+|---|---|
+| sib | sing-box 的 `tun.dns_mode`。1.13.2 起就会写（issue #3878，当时是隐式行为），1.14 才变成正式开关：`hijack`（默认）= `native` + 劫持 53 |
+| miho | mihomo 没有对应能力，由 `mihomo-dns-owner.service` 在 tun 就绪、DNS 监听就绪后写 per-link DNS + `~.` |
+
+两者都不写全局上游。自检**不认谁来写，只认结果里有没有**：没有任何接口带 `~.`
+就是失败（2026-12-03 补的断言；此前 zen14 一直是这个状态却检查通过）。
+
+**失效方向是刻意选的**：`mihomo-dns-owner` 在 DNS 监听没就绪时**不设** DNS 并
+失败退出，宁可留在旧上游（能解析，但查询不进代理），也不把解析指到一个没人应答
+的地址上（所有查询失败）。
 
 **判据有两条，主次不能反**：
 
 1. 带 `~.` 路由域 → 跳过。这是语义判据，而且覆盖了真实运行时路径：Wi-Fi 重连、
    NetworkManager 重启都会再触发 up，那时 tun 早已带上 `~.`。
 2. `/sys/class/net/<if>/device` 不存在 → 跳过。这是结构兜底，只补一个窗口：
-   sing-box 创建 tun 后先无 `~.`、随后才设，dispatcher 可能赶在中间。
+   客户端创建 tun 后先无 `~.`、随后才设（sing-box 自己写，miho 由 dns-owner 写），
+   dispatcher 可能赶在中间。
 
 只留第二条也能工作，但它解释不了「为什么」，下次有人改判据时很容易改错。
 
-**验结果，不只看脚本**：`net-policy-check` 里有一段运行时断言——任何带 `~.` 的接口，
-其 DNS 必须是私网/回环。违反时该单元变 failed。这是唯一能接住「判据写对了但被别
-的东西覆盖」的手段：
+**验结果，不只看脚本**：`net-policy-check` 里有两条运行时断言——(1) 必须存在带 `~.`
+的接口；(2) 那个接口的 DNS 必须是私网/回环。任一条违反该单元就 failed。这是唯一
+能接住「判据写对了但被别的东西覆盖」的手段：
 
 ```bash
-resolvectl status singtun0          # DNS Servers 应是 172.19.0.2 / fdfe:…，不是公网
+resolvectl status Meta              # miho：DNS Servers 应是 127.0.0.1，且 DNS Domain 有 ~.
+resolvectl status singtun0          # sib ：DNS Servers 应是 172.19.0.2 / fdfe:…，不是公网
 resolvectl query www.gstatic.com    # 应返回 fakeip（198.18.x.x），不是真实 IP
-systemctl status net-policy-check   # 失败时会直接标出哪个接口的 DNS 跑偏了
+systemctl status mihomo-dns-owner    # miho：failed 说明 tun/DNS 监听没就绪，此时查询仍走旧上游
+systemctl status net-policy-check   # 失败时会直接标出缺作用域、或哪个接口的 DNS 跑偏了
 ```
 
 ## 待办
