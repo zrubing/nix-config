@@ -100,3 +100,13 @@
 # bundled core.
 - id: blackhole
   name: './dsh-blackhole/lib/index.js'
+
+# ── 跨 session 历史检索（session_grep）──────────────────────────────────────
+# 无派生索引：每次调用用 ripgrep 现场解压 + 匹配会话仓库，默认只搜调用方
+# workspace（约 1 秒），scope: "all" 搜全部（约 5 秒）。替代上游
+# `experimental-session-search` 的 FTS5 派生索引——后者在本机 1.2 GB 语料上首次
+# 建库 10 分钟、内存峰值 5.5 GB，且与多进程写会话仓库冲突（实测见
+# modules/home/dsh/default.nix 的 sessionGrepBundle 注释）。
+# 包由该 bundle 播种进 profile 的 node_modules，这里按绝对包名挂载。
+- id: tool-session-grep
+  name: 'dsh-session-grep'

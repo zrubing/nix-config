@@ -275,20 +275,31 @@ let
   # 而 TUI 会接管终端 → 检查超时失败。
   # 三条 profile 共用的本地 bundle 再叠上 llm-pi-ai 的 provider 表。
   #
-  # `experimental-session-search` 是上游自带的跨 session 检索（默认不挂）。
-  # 本仓库的 `recall` 只读**当前** session 的事件日志，所以「这个决定以前讨论过
-  # 吗」这类问题它结构上答不了——2026-11-12 实测：模型只能手写 zstd+python 扫
-  # `~/.dsh/sessions` 才找回三天前的结论。挂上它补的正是这一段：
-  #   - 五个只读工具 session_search / session_event_search / session_trace /
-  #     session_event_trace / session_event_read；
-  #   - 授权按 `cwd` 精确匹配，只看得见同一个 workspace 的历史 session；
-  #   - 索引是 `:memory:` SQLite FTS5，openAt: first-search，首次搜索才建。
-  # 代价是每次请求多带五份短 schema 与一段固定提示（约 500 token），所以它是
-  # 显式列在这里、不是跟着 base 一起来。上游标 experimental，升级时留意它的
-  # cordis.patch.yml（`optional-session-search` 组）是否改名。
+  # 跨 session 历史检索：仓库自研的 ripgrep 现场扫描（plugins/session-grep）。
+  #
+  # 为什么不用上游 `experimental-session-search`：它是 SQLite FTS5 派生索引。
+  # 2026-12-03 在本机实测（语料 1188 MB / 948 个会话 / 约 160 万事件）：
+  #   - 一次全量建库 10 分钟，进程内存峰值 5.5 GB，索引落盘 1.17 GB；
+  #   - 首次读旧格式会话会迁移重写文件，revision 因此全变 → 第二轮又全量重读；
+  #   - 它的"稳定观测"要求两次 listing 一致且只重试一次，与多个 DSH 进程同时写
+  #     `~/.dsh/sessions` 直接冲突（本机常驻 8~10 个），失败即整轮报错；
+  #   - 单条畸形旧会话（turn/end 的 reason 带多余 stack 成员）足以让所有搜索永久
+  #     报 `SESSION_QUERY_PERSISTENCE_FAILED`。
+  # 换成无派生状态的实现后：工作区范围约 1 秒、全库约 5 秒，坏文件只影响它自己。
+  #
+  # `patch = null` 是刻意的：这个 bundle 只把包播进 profile 的 node_modules，让
+  # `my-standard` preset 按包名挂载；host 平面不插任何行（与官方 dsh-tool-bash
+  # 同一处境：包在，挂不挂由 preset 决定）。
+  sessionGrepBundle = dshLocal.mkBundle {
+    name = "dsh-session-grep";
+    version = "0.1.0";
+    src = ./plugins/session-grep;
+    meta.description = "dsh tool: ripgrep-backed past-session search without a derived index";
+  };
+
   hostBundles = dshLocal.hostBundles ++ [
     llmRoutesBundle
-    dshLocal.upstreamBundles.experimental-session-search
+    sessionGrepBundle
   ];
 
   # Multica 的 DSH runtime bridge。上游只发 TS 源码，packages/dsh-multica-runtime
