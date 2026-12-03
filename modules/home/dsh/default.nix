@@ -36,7 +36,8 @@
 #   2. bundle 层一个 `!!js` 都没有（带运行期端点的路由整条从 bundle 移出，
 #      端点只在这份渲染结果里），所以 pi-ai 的 `Config()` 永远看到字符串 —— kernel
 #      侧「校验前先求值 !!js」那个补丁因此不再需要，已删。
-#   3. 只有 llm-pi-ai 这一行归 nix；其它行（agent-default-model、ui-settings-general、
+#   3. 归 nix 渲染的只有两行：llm-pi-ai（端点）与 dsh-mcp-server（端点令牌 +
+#      默认模型 + 三个策略开关）；其它行（agent-default-model、ui-settings-general、
 #      dsh-tui 偏好）仍是 dsh 的运行期状态，逐字节不动。
 #
 # 语义 = rebuild 回到声明态，运行时改动活到下次 rebuild；真改过才重启 dsh-web。
@@ -1651,8 +1652,12 @@ in
         template=${profilePatch}
         env_file=${lib.escapeShellArg (if cfg.envFile != null then cfg.envFile else "")}
         relay=""
+        mcp_token=""
         if [ -n "$env_file" ] && [ -f "$env_file" ]; then
           relay="$(${pkgs.bash}/bin/bash -c 'set -a; . "$1" >/dev/null 2>&1; printf %s "''${DEEPSEEK_RELAY_BASE_URL-}"' _ "$env_file")"
+          # 同一个文件里的 DSH_MCP_TOKEN（clan vars dsh-mcp-token）。只有 web
+          # profile 用得到：它是唯一挂了 dsh-mcp-btwy bundle 的 profile。
+          mcp_token="$(${pkgs.bash}/bin/bash -c 'set -a; . "$1" >/dev/null 2>&1; printf %s "''${DSH_MCP_TOKEN-}"' _ "$env_file")"
         fi
         if [ -z "$relay" ]; then
           echo "WARN: 读不到 DEEPSEEK_RELAY_BASE_URL（''${env_file:-未配置 envFile}），跳过 profile 渲染" >&2
@@ -1682,13 +1687,33 @@ in
 
           staged="$(${pkgs.coreutils}/bin/mktemp "$patch.XXXXXX")"
           if TPL="$template" RELAY="$relay" ${lib.getExe pkgs.yq-go} "$render" "$patch" >"$staged" 2>/dev/null && [ -s "$staged" ]; then
+            # web profile 额外一行：dsh-mcp-btwy 的端点配置。token 来自 dsh.env，
+            # 其余字段是策略：默认模型钉在 multica 那条 dsh 用的同一路由
+            # （deepseek-relay/deepseek-flash）；restrictToOwner 让外部 harness
+            # 只看见自己创建的会话；不代答危险审批，但可以回答 ask_user_question；
+            # exposeToDsh 关掉——端点只服务外部 harness，不给 dsh 自己再套一层。
+            #
+            # 只对 web 渲染：bundle 只挂在 web profile，其它 profile 没有这个
+            # 条目，写同 id 的行会以 "patch: entry not found" 拒绝启动。
+            if [ "$target" = "${profileNames.web}" ] && [ -n "$mcp_token" ]; then
+              mcp_row='[.[] | select(.id != "dsh-mcp-server")] + [{"id":"dsh-mcp-server","config":{"token":(strenv(MCP_TOKEN)),"defaultModel":{"provider":"deepseek-relay","model":"deepseek-flash"},"restrictToOwner":true,"answerApprovals":false,"answerQuestions":true,"exposeToDsh":false}}]'
+              if MCP_TOKEN="$mcp_token" ${lib.getExe pkgs.yq-go} "$mcp_row" "$staged" >"$staged.mcp" 2>/dev/null && [ -s "$staged.mcp" ]; then
+                ${pkgs.coreutils}/bin/mv -f "$staged.mcp" "$staged"
+              else
+                ${pkgs.coreutils}/bin/rm -f "$staged.mcp"
+                echo "WARN: $patch 的 dsh-mcp-server 行渲染失败" >&2
+              fi
+            elif [ "$target" = "${profileNames.web}" ]; then
+              echo "WARN: dsh.env 里没有 DSH_MCP_TOKEN，跳过 $patch 的 dsh-mcp-server 行" >&2
+            fi
+
             # cmp 在 diffutils 里，不在 coreutils（踩过一次：127 当成了「有差异」）。
             if ${pkgs.diffutils}/bin/cmp -s "$staged" "$patch"; then
               ${pkgs.coreutils}/bin/rm -f "$staged"
             else
               ${pkgs.coreutils}/bin/chmod --reference="$patch" "$staged"
               ${pkgs.coreutils}/bin/mv -f "$staged" "$patch"
-              echo "dsh: $target 的 llm-pi-ai 行已渲染（端点来自 dsh.env）"
+              echo "dsh: $target 的 profile 行已渲染（端点/令牌来自 dsh.env）"
               changed=1
             fi
           else

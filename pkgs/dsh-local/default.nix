@@ -523,6 +523,39 @@ const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
     patch = patchText "dsh-mcp" mcpEntries;
   };
 
+  # dsh-mcp-btwy：把常驻 Harness 发布成一个 MCP 端点（/mcp），外部 harness
+  # （Hermes）可以建会话、推进回合、等待结果、续会话、读对话。零运行时依赖。
+  #
+  # 端点只绑 Harness Web 的地址（dsh-web 是 127.0.0.1:3080），Bearer token 由
+  # profile 层的 dsh-mcp-server 行给（activation 从 dsh.env 读 DSH_MCP_TOKEN）。
+  # 行配置（defaultModel / restrictToOwner / 代答开关）也在 activation 里写。
+  #
+  # 版本跟 npm 走：上游 README 声明按「服务契约」兼容（不 import DSH 包），
+  # 0.2.3-alpha.2 上实测 26 工具 + run/continue/list 可用。
+  mcpBtwySrc = npmSrc {
+    name = "dsh-mcp-btwy";
+    version = "1.2.4";
+    hash = "sha256-c8xfeMg1fN0U9YcDHoMXcN1uIQVUx+xVxylwnzxqjSM=";
+  };
+
+  mcpBtwy = mkBundle {
+    name = "dsh-mcp-btwy";
+    version = "1.2.4";
+    src = mcpBtwySrc;
+    # 上游包自带同一份 patch；mkBundle 用这里的内容覆盖，所以必须逐字对齐
+    # （两行：端点 + 任务启动进度同步）。
+    patch = patchText "dsh-mcp-btwy" ''
+      - insert:
+          - id: dsh-mcp-server
+            name: 'dsh-mcp-btwy'
+            config: {}
+          - id: dsh-work-sync
+            name: 'dsh-mcp-btwy/work-sync'
+            config: {}
+    '';
+    meta.description = "Publish the running Harness as an MCP endpoint for external agent harnesses";
+  };
+
   shellEnv = mkDeclBundle {
     name = "dsh-shell-env";
     description = "Credential injection through the trusted DSH_* shell-env registry (OpenBao / Woodpecker / HuggingFace).";
@@ -1304,5 +1337,5 @@ in
   '';
 
   # web profile 专属（浏览器半区）。
-  webBundles = [ modelSelectPlus webSearchRoute ];
+  webBundles = [ modelSelectPlus webSearchRoute mcpBtwy ];
 }

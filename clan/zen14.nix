@@ -204,6 +204,24 @@
     '';
   };
 
+  # DSH MCP 端点的持有者令牌（dsh-mcp-btwy 在常驻 Harness 上发布 /mcp）。
+  # 外部 harness（Hermes）用 Authorization: Bearer 调用；必须是固定值，否则
+  # 插件每次启动都会重新生成，外部配置随之失效。
+  # 消费方：home sops 渲染进 dsh.env 的 DSH_MCP_TOKEN（profile 行配置引用它），
+  # Hermes 侧 hermes.env 的同名变量（mcp_servers 的 header 引用它）。
+  # 换值：clan vars set zen14 dsh-mcp-token/token
+  clan.core.vars.generators.dsh-mcp-token = {
+    prompts.token = {
+      description = "Bearer token for the DSH MCP endpoint (dsh-mcp-btwy)";
+      type = "hidden";
+    };
+    files.token.secret = true;
+
+    script = ''
+      tr -d '\n' < $prompts/token > $out/token
+    '';
+  };
+
   # DeepSeek 官方平台（api.deepseek.com）的 API key。原先存私有 nix-secrets 仓库的
   # sops env.yaml（deepseek/api_key），2026-09-20 迁入 clan vars——官方 key 与
   # relay key 各自单一来源，轮换只改 clan vars，不再需要改私有仓库 + 更新

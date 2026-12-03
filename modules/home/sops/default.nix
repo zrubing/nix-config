@@ -132,6 +132,16 @@ in
       format = "binary";
     };
 
+    # DSH MCP 端点的持有者令牌（clan vars dsh-mcp-token）：dsh-mcp-btwy 在常驻
+    # Harness 上发布 /mcp，外部 harness（Hermes）用 Authorization: Bearer 调用。
+    # 必须固定，否则插件每次启动重新生成、外部配置失效。
+    # 渲染进 dsh.env 的 DSH_MCP_TOKEN：dsh 侧由 activation 写进 profile 的
+    # dsh-mcp-server 行，Hermes 侧 mcp_servers 的 header 引用同名 env。
+    sops.secrets."dsh-mcp/token" = {
+      sopsFile = ../../../vars/per-machine/zen14/dsh-mcp-token/token/secret;
+      format = "binary";
+    };
+
     # ApiPost MCP token：密文由 clan vars 管理（clan/zen14.nix 的 apipost-mcp-token
     # generator，写入 vars/per-machine/zen14/apipost-mcp-token/）。加密 recipients
     # 同时含 machines/zen14 与 users/jojo，故这里可用 jojo 的 age(ssh) key 解密。
@@ -474,6 +484,9 @@ in
         # 插件），此处渲染进 dsh-web 宿主进程 env 供该插件 resolve。
         WOODPECKER_SERVER=${config.sops.placeholder."woodpecker/server"}
         WOODPECKER_TOKEN=${config.sops.placeholder."woodpecker/token"}
+        # dsh-mcp-btwy 的端点令牌（见上面 dsh-mcp/token 注释）：activation 从本
+        # 文件读出它，写进 profile 的 dsh-mcp-server 行；不要写进 nix store。
+        DSH_MCP_TOKEN=${config.sops.placeholder."dsh-mcp/token"}
         # 模型 bash 调用的自动桥接（见 home.file ".dsh/dsh-bash-env.sh"）：
         # bash 非交互启动时 source BASH_ENV，把 shell-env 注入的 DSH_WOODPECKER_*
         # 转回 WOODPECKER_*，woodpecker-cli 无需 agent 手动转换即可直接使用。
