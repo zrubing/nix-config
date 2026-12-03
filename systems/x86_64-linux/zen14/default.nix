@@ -351,8 +351,8 @@ in
 
       };
     };
-    # 暂时关闭，避免 sops secret k8s_port_forward/commands 缺失导致系统构建失败。
-    k8s-port-forward.enable = true;
+    # 转发断开会连带系统服务反复重启；需要时手动跑 kubectl port-forward。
+    k8s-port-forward.enable = false;
     # kubefwd 先关：两个转发目标都要跨集群上下文维护，收益不抵成本。
     # 重新启用时在下面写 forwards；主机名/上下文名不要带地名。
     kubefwd.enable = false;
