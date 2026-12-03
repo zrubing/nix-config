@@ -2,7 +2,7 @@
 
 > **公开仓库写作规则（先读这条）**
 > 本仓库公开在 GitHub，本文及 `docs/` 下任何文档只写**机制、路径、命令**，
-> 不写**标识符**：Cloudflare account id、R2 bucket 名与 endpoint、公网/内网 IP、
+> 不写**标识符**：Cloudflare account id、R2 bucket 名与 endpoint、内网/公网 IP、
 > 各类 token、密钥指纹、主机与账号的对应关系。需要具体值时用 `<bucket>`、
 > `<account-id>` 这类占位符，真值放 clan vars 或 `pass`。
 > 判断标准：这条信息被陌生人看到，能不能用来定位、冒充或免密访问？能，就不写。
@@ -12,67 +12,94 @@
 
 ## 1. 体系总览
 
-本机（zen14）上有三套互不覆盖的 secrets 体系，钥匙和锁的对应关系如下：
-
 | 体系 | 密文位置 | 解密用的 key | 谁在用 |
 |---|---|---|---|
-| NixOS 级 sops | `nix-secrets/secrets/env.yaml` 等 | `/etc/ssh/ssh_host_ed25519_key` | `modules/nixos/sops`：easytier 等系统服务 |
-| home 级 sops | `nix-secrets/**/*.age`、本仓库 `systems/x86_64-linux/zen14/secrets/AGENTS.md` | `~/.ssh/id_ed25519` | `modules/home/sops`：dsh.env、default.env 等 |
-| clan vars | `vars/per-machine/zen14/<generator>/<file>/secret` | host key **或** `~/.ssh/id_ed25519` | `clan/zen14.nix` 定义的 18 组变量 |
-| nix-secrets 通用 | `~/codeWorkspace/nix-secrets/*.age` | 5 把 SSH key 中任意一把 | agenix 手动解密 |
-| GPG / pass | `~/.local/share/password-store`（56 条） | GPG subkey | pass 命令 |
+| NixOS 级 sops（本仓库，PQ） | `systems/**/secrets`、`vars/per-machine/zen14/**/secret` | zen14：`/var/lib/sops-nix/pq-key.txt`（host PQ）；nova13：`~/.config/sops/age/keys.txt`（jojo PQ） | `modules/nixos/sops` |
+| home 级 sops（本仓库，PQ） | `systems/.../AGENTS.md`、`vars/...` | `~/.config/sops/age/keys.txt`（jojo PQ） | `modules/home/sops` |
+| 私有 nix-secrets 仓（仍 X25519） | `secrets/env.yaml`、`*.age` | SSH 派生的 X25519 age 身份 | 两机的 sops-nix 仍引用 |
+| clan vars（PQ） | `vars/per-machine/zen14/<generator>/<file>/secret` | 3 个 PQ recipient（zen14 host + jojo@zen14 + jojo@nova13） | `clan/zen14.nix` |
+| nix-secrets agenix（仍 X25519） | `*.age` | SSH key | agenix 手动解密 |
+| GPG / pass | `~/.local/share/password-store` | GPG subkey | `pass` 命令 |
 
-## 2. 钥匙的派生关系
+一句话：**本仓库自己的 sops 文件（`systems/**` + `clan vars`）已经 PQ-only；私有 `nix-secrets` 和 agenix 仍是 X25519，靠 sops-nix 同时加载两套 key 共存。**
 
-SSH 私钥可以直接转换成 age 身份，转换公式是 `ssh-to-age`：
+## 2. 钥匙
 
-| SSH 私钥 | 派生的 age 公钥（前 16 位） | 备注 |
+### 2.1 PQ age 身份
+
+- 收件人 `age1pq1...`，私钥 `AGE-SECRET-KEY-PQ-1...`；ML-KEM-768 + X25519 hybrid。
+- **不能从 SSH key 派生**，必须单独 `age-keygen -pq` 生成；sops 用 `age.ParseHybridRecipient/Identity` 识别。
+- 位置：
+
+| 身份 | 私钥位置 | 公钥写入 |
 |---|---|---|
-| `/etc/ssh/ssh_host_ed25519_key` | `age1wy5lwhs0s5kj` | 主机身份，随机器生成 |
-| `~/.ssh/id_ed25519` | `age18punjd2wdz9s` | 个人身份，`.sops.yaml` 里的 zen14 admin |
-| nova13 的对应 key | `age1hdh4aq9dhsnk` | `.sops.yaml` 里的 nova13 |
+| zen14 host | `/var/lib/sops-nix/pq-key.txt`（root 0600） | `sops/machines/zen14/key.json` |
+| jojo@zen14 | `~/.config/sops/age/keys.txt`（0600；含迁移前 X25519 + PQ） | `.sops.yaml`、`sops/users/jojo/key.json` |
+| jojo@nova13 | nova13 的 `~/.config/sops/age/keys.txt`（0600；PQ） | `.sops.yaml`、`sops/users/jojo/key.json` |
 
-自查命令（只读公钥，安全）：
+- 备份：`pq-keys-backup.tar.gz.age`（`age -p` 口令加密），R2 + U 盘各一份。
+- **不要**把 PQ 私钥明文入库，也不要只用 X25519/agenix 单层加密后入库；未来量子攻击者可以先破外层拿到 PQ 私钥，等于没迁移。
 
-```bash
-nix run nixpkgs#ssh-to-age -- -i /etc/ssh/ssh_host_ed25519_key.pub
-nix run nixpkgs#ssh-to-age -- -i ~/.ssh/id_ed25519.pub
-```
+### 2.2 旧 X25519 身份（仍在用）
+
+- 只用于私有 `nix-secrets` 仓和 agenix 的旧文件；本仓库 PQ 文件的 metadata 里没有 X25519 stanza。
+- 派生：`ssh-to-age`，来自 host key 与 personal key。
+- zen14 的 `~/.config/sops/age/keys.txt` 里仍保留旧 X25519 身份，方便手工 `sops` 解 `nix-secrets`；这不影响 PQ 文件的安全性（文件里没有对应 stanza）。
+- nova13 的旧身份在 `~/.ssh/id_ed25519`，由 `sops.age.sshKeyPaths` 加载。
 
 ## 3. 各体系怎么解
 
 ### 3.1 NixOS 级 sops
 
-由 `sops-nix` 在 activation 阶段自动完成，key 配置在 `modules/nixos/sops/default.nix`：
+`modules/nixos/sops/default.nix`：
 
 ```nix
 sops.age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
+sops.age.keyFile = "/var/lib/sops-nix/pq-key.txt";
 ```
+
+- `sshKeyPaths` 只用于 `nix-secrets` 的旧 X25519 文件。
+- `keyFile` 用于本仓库 PQ 文件。
+
+nova13 在 `systems/x86_64-linux/nova13/default.nix` 覆盖：
+
+```nix
+sops.age.keyFile = lib.mkForce "/home/jojo/.config/sops/age/keys.txt";
+```
+
+因为 nova13 的 NixOS/home sops 统一用 jojo 用户 key，没有 host/user 分家。
 
 手工确认某个值（会输出明文，注意环境）：
 
 ```bash
-sops -d --extract '["easytier/ali/network_secret"]' \
+# 本仓库 PQ 文件（clan vars；binary 模式，输出丢弃）
+sudo SOPS_AGE_KEY_FILE=/var/lib/sops-nix/pq-key.txt \
+  sops -d vars/per-machine/zen14/aliyun-work/access-key-id/secret >/dev/null
+
+# 旧 nix-secrets 文件（仍 X25519，用 SSH key）
+SOPS_AGE_SSH_PRIVATE_KEY_FILE=~/.ssh/id_ed25519 \
+  sops -d --extract '["easytier/ali/network_secret"]' \
   ~/codeWorkspace/nix-secrets/secrets/env.yaml
 ```
 
 ### 3.2 home 级 sops
 
-key 配置在 `modules/home/sops/default.nix`：
+`modules/home/sops/default.nix`：
 
 ```nix
-sops.age.sshKeyPaths = [ "/home/jojo/.ssh/id_ed25519" ];
+sops.age.sshKeyPaths = [ "/home/<user>/.ssh/id_ed25519" ];
+sops.age.keyFile = "/home/<user>/.config/sops/age/keys.txt";
 ```
+
+home 的 PQ secret 用 `keyFile`；`nix-secrets` 旧文件用 SSH key。
 
 ### 3.3 clan vars
 
-`clan/zen14.nix` 里每个 generator 对应 `vars/per-machine/zen14/<generator>/<file>/secret`，sops 元数据里有 **3 个 recipient**：
+`clan/zen14.nix` 的 generator 对应 `vars/per-machine/zen14/<generator>/<file>/secret`。当前 recipients 是 3 个 PQ key：
 
-1. `age1wy5lwhs0s5kj`（host key）
-2. `age18punjd2wdz9s`（`~/.ssh/id_ed25519`）
-3. `age1hdh4aq9dhsnk`（nova13）
-
-所以 host key 丢了还能用个人 key 解。
+1. zen14 host PQ
+2. jojo@zen14 PQ
+3. jojo@nova13 PQ
 
 ```bash
 # 读某个变量（会输出明文）
@@ -80,25 +107,36 @@ nix run .#clan -- vars get zen14 deepseek-api-key/api-key
 
 # 换值
 nix run .#clan -- vars set zen14 cloudflare-r2/access-key-id
+
+# 按 sops/**/key.json 重加密（只改 recipient 包裹，不换 data key）
+nix run .#clan -- vars fix zen14
 ```
 
-`vars set` 会自动 git commit（`vars: update xxx for machine zen14`），不需要手动 add。
+`vars set` 会自动 git commit（`vars: update xxx for machine zen14`）。换 data key 要单独 `sops rotate -i <file>`。
 
-### 3.4 nix-secrets 通用文件
+### 3.4 私有 nix-secrets 仓（仍 X25519）
 
-`secrets.nix` 里 `publicKeys` 定义了 5 个 SSH 公钥，覆盖 zen14 / nova13 / bootstrap，任意一把私钥都能解。
+`secrets/env.yaml` 等仍用 SSH 派生 key；sops-nix 的 `sshKeyPaths` 会加载。手工解：
 
 ```bash
-# -d 需要同目录有 secrets.nix 才能定位 recipients
-nix run nixpkgs#age -- -d -i ~/.ssh/id_ed25519 -o /tmp/out \
-  ~/codeWorkspace/nix-secrets/secrets/env.yaml  # env.yaml 是 sops 格式，用 sops -d
+SOPS_AGE_SSH_PRIVATE_KEY_FILE=~/.ssh/id_ed25519 \
+  sops -d --extract '["easytier/ali/network_secret"]' \
+  ~/codeWorkspace/nix-secrets/secrets/env.yaml
 ```
 
-### 3.5 GPG 私钥的双层 age 加密
+### 3.5 nix-secrets 通用文件（agenix）
 
-`zrubing-primary-key.priv.age.age` 和 `zrubing-gpg-subkeys.priv.age.age` 是**双层 age**，设计来自
-[个人数据安全不完全指南](https://thiscute.world/posts/an-incomplete-guide-to-data-security/)：
-GPG 自身导出的备份强度不够，所以先做一次 passphrase 对称加密，再用 agenix 非对称加密。
+`secrets.nix` 的 `publicKeys` 定义 SSH 公钥，任意一把私钥都能解；仍走 X25519。
+
+```bash
+# agenix 的 .age 文件是 age 格式，不是 sops 格式
+age -d -i ~/.ssh/id_ed25519 -o /tmp/out \
+  ~/codeWorkspace/nix-secrets/<file>.age
+```
+
+### 3.6 GPG 私钥的双层 age 加密
+
+`zrubing-primary-key.priv.age.age` 和 `zrubing-gpg-subkeys.priv.age.age` 是**双层 age**：
 
 | 层 | 加密方式 | 解密需要 |
 |---|---|---|
@@ -111,122 +149,116 @@ GPG 自身导出的备份强度不够，所以先做一次 passphrase 对称加�
 cd ~/codeWorkspace/nix-secrets
 
 # 第一层：SSH key
-nix run nixpkgs#age -- -d -i ~/.ssh/id_ed25519 -o /tmp/step1 \
+age -d -i ~/.ssh/id_ed25519 -o /tmp/step1 \
   zrubing-primary-key.priv.age.age
 
 # 第二层：passphrase（会提示输入，不回显）
-nix run nixpkgs#age -- -d -o /tmp/primary.asc /tmp/step1
+age -d -o /tmp/primary.asc /tmp/step1
 
-# 导入 GPG
 gpg --import /tmp/primary.asc
-
-# 清理明文
 shred -u /tmp/step1 /tmp/primary.asc
-```
-
-验证第一层确实是双层结构（解密后仍应以 `age-encryption.org/v1` 开头）：
-
-```bash
-head -c 22 /tmp/step1
 ```
 
 ## 4. 必须记住的凭据
 
-这几个密码**不能存在任何机器上**，只能靠记忆或离线纸质备份：
-
 | 凭据 | 作用 | 丢失后果 |
 |---|---|---|
-| age passphrase | 解 GPG 备份的内层 | GPG 私钥无法恢复 → pass 全库作废 |
-| GPG 主密钥 passphrase | 使用 GPG（含 pass） | 同上 |
+| `pq-keys-backup` 的 age passphrase | 解 PQ key 归档 | 若三台机的 key 也没了，PQ 文件不可恢复 |
+| `keys-backup` 的 age passphrase | 解 SSH 根 key 归档 | SSH/agenix 根 key 无法恢复 |
+| GPG 主密钥 passphrase | 使用 GPG（含 pass） | pass 全库作废 |
 | LUKS passphrase | 开机解密系统盘 | 系统盘数据不可读 |
-| SSH key passphrase | 使用 `~/.ssh/id_ed25519` 等 | 需重新生成 key 并 rekey 所有 secrets |
+| SSH key passphrase | 使用 `~/.ssh/id_ed25519` 等 | 需重新生成并 rekey |
 
-## 5. 灾难恢复流程
+这些密码**不能存在任何机器上**，只能靠记忆或离线纸质备份。
 
-### 5.1 场景 A：host key 丢失
+## 5. 灾难恢复
 
-影响：NixOS 级 sops 解不开；clan vars 仍可用 `~/.ssh/id_ed25519` 解。
+### 5.1 场景 A：某台机器的 PQ key 丢失
+
+影响：该机的 NixOS/home sops 解不开 PQ 文件；另一台机仍能解。
 
 ```bash
-# 1) 确认个人 key 能解 clan vars
-nix run .#clan -- vars get zen14 deepseek-api-key/api-key
-
-# 2) 解出所有需要的值，或者
-#    把 host key 的公钥换成新生成的，然后对 nix-secrets rekey
-agenix -r -i ~/.ssh/id_ed25519
-
-# 3) 更新 .sops.yaml 与 secrets.nix 里的 host key 公钥
+# 从归档恢复对应 key 到原路径，例如：
+age -d <path>/pq-keys-backup.tar.gz.age | tar xzf -
+sudo install -d -m 700 /var/lib/sops-nix
+sudo install -m 600 zen14-host-pq.key /var/lib/sops-nix/pq-key.txt
+# jojo keyring
+install -d -m 700 ~/.config/sops/age
+install -m 600 jojo-zen14-keys.txt ~/.config/sops/age/keys.txt
 ```
 
-### 5.2 场景 B：id_ed25519 丢失
+恢复后 `nixos-rebuild switch` / `home-manager switch` 重新激活。
 
-影响：home 级 sops、nix-secrets 通用文件、clan vars（部分）解不开；host key 仍能解 NixOS sops 与 clan vars。
+如果 key 确实丢了：在另一台机生成新 PQ key，把公钥加入 `.sops.yaml` 与 `sops/**/key.json`，在另一台机能解密的机器上跑 `sops updatekeys` / `clan vars fix`，再 `sops rotate -i` 换 data key。
+
+### 5.2 场景 B：jojo 个人 PQ key 丢失
+
+影响：zen14 的 home sops、clan CLI 解不开；nova13 的 jojo key 或 zen14 host PQ 仍能解部分文件。
 
 ```bash
-# 1) 用 host key 导出 clan vars 里需要的东西
+# 在 nova13 上解出需要的值，或从 pq-keys-backup 恢复 jojo key
 nix run .#clan -- vars get zen14 cloudflare-api-token/token
-
-# 2) 重新生成个人 key，公钥加回 secrets.nix 的 publicKeys 与 .sops.yaml
-ssh-keygen -t ed25519 -a 256 -C "jojo@zen14"
-agenix -r -i /etc/ssh/ssh_host_ed25519_key
 ```
+
+恢复后重跑 `home-manager switch`。
 
 ### 5.3 场景 C：整机重装
 
-前提：`~/.ssh/id_ed25519` 或 host key 至少有一把在手（离线备份）。
+1. 装系统。
+2. **先从归档恢复 PQ key**：`/var/lib/sops-nix/pq-key.txt`、`~/.config/sops/age/keys.txt`。
+3. 再 `nixos-rebuild switch`；`sops.age.keyFile` 必须在 activation 前存在。
+4. **不要用 `sops.age.generateKey`**：它只调用 `age-keygen`，生成的是 X25519，不是 PQ。
 
-1. 装系统，生成 host key（`ssh-keygen -A`）。
-2. 把新 host key 的公钥发到一台还能解 secrets 的机器。
-3. 在那边把它加进 `secrets.nix` 的 `publicKeys` 和 `.sops.yaml`，跑 `agenix -r`，commit & push。
-4. 新机器 `git clone` 配置仓库，`nixos-rebuild switch`，agenix 自动解密。
-5. 用 `~/.ssh/id_ed25519` + age passphrase 解出 GPG 私钥，恢复 pass。
+```nix
+# 错误做法：sops.age.generateKey = true;
+# 正确：手工恢复 keyFile
+sops.age.keyFile = "/var/lib/sops-nix/pq-key.txt";
+```
 
 ### 5.4 场景 D：pass 解不开
 
 1. 先确认 GPG 私钥在不在：`gpg --list-secret-keys`。
-2. 不在就从 `zrubing-gpg-subkeys.priv.age.age` 按 3.5 解出来导入。
+2. 不在就从 `zrubing-gpg-subkeys.priv.age.age` 按 3.6 解出来导入。
 3. 主密钥是 `sec#`（离线），只有 subkey 在本地 —— 解密 pass 只需要 subkey。
+
+### 5.5 场景 E：PQ key 和归档全丢
+
+若三台机器的 PQ key 和两份 `pq-keys-backup` 全部丢失，PQ 文件不可恢复。这是与旧 SSH 方案同级的单点；`pq-keys-backup` 的口令必须独立保存。
 
 ## 6. 根密钥备份
 
-两把根 key（`~/.ssh/id_ed25519`、`/etc/ssh/ssh_host_ed25519_key`）打包成一个 **age 对称加密归档**（`age -p`，独立 passphrase），存三处：
+两套归档，都是 `age -p`（scrypt + ChaCha20-Poly1305，对称加密，不受量子威胁；前提是口令够强）：
+
+| 归档 | 内容 | 用途 |
+|---|---|---|
+| `keys-backup.tar.gz.age` | `id_ed25519`、host key、`.pub`、README | SSH 根 key（旧） |
+| `pq-keys-backup.tar.gz.age` | `zen14-host-pq.key`、`jojo-zen14-keys.txt`、`jojo-nova13-keys.txt`、`PUBKEYS.txt`、README | PQ key（新） |
+
+每个归档两份（R2 异地 + U 盘离线），打包时本机 `/tmp` 临时一份：
 
 | 副本 | 位置 | 用途 |
 |---|---|---|
-| 1 | Cloudflare R2：`r2:<bucket>/keys/zen14/keys-backup.tar.gz.age` | 异地副本，不依赖任何本机硬件 |
-| 2 | U 盘 `/run/media/jojo/ALU/keys-backup.tar.gz.age` | 随身/离线 |
-| 3 | 本机 `/tmp/keybackup`（临时） | 打包源，用完即删 |
-
-归档内容：
-
-```
-id_ed25519                  个人 SSH 私钥 → age18punjd2wdz9s…
-id_ed25519.pub
-ssh_host_ed25519_key        主机 SSH 私钥 → age1wy5lwhs0s5kj…
-ssh_host_ed25519_key.pub
-README.txt                  恢复说明
-```
+| 1 | `r2:<bucket>/keys/zen14/keys-backup.tar.gz.age` | SSH 归档，异地 |
+| 2 | `r2:<bucket>/keys/zen14/pq-keys-backup.tar.gz.age` | PQ 归档，异地 |
+| 3 | U 盘同名两份 | 随身/离线 |
+| 4 | 本机 `/tmp`（临时） | 打包源，用完即删 |
 
 恢复方式：
 
 ```bash
-age -d keys-backup.tar.gz.age | tar xzf -
+age -d pq-keys-backup.tar.gz.age | tar xzf -
+cat PUBKEYS.txt   # 只含公钥，恢复后对照
 ```
 
-R2 凭据存在 clan vars（`cloudflare-r2/*`，取用方式见 3.3）。**bucket 名不入库**，与归档 passphrase 一起记在密码管理器里。
-
-**必须记住的**：归档的 age passphrase（`age -p` 时设的那个）。它与 GPG passphrase、LUKS passphrase 相互独立，**不要和归档存在一起**。
-
-### 已解决
-
-- `~/.ssh/id_ed25519` 此前只以**明文**形式放在 U 盘（与 `.pub` 同目录）—— 已改为加密归档，U 盘上的明文私钥已删除。
-- `/etc/ssh/ssh_host_ed25519_key` 此前完全无备份 —— 已纳入同一归档。
+**必须记住的**：两个归档的 age passphrase。它们与 GPG passphrase、LUKS passphrase 相互独立，**不要和归档存在一起**。
 
 ## 7. 仍然存在的缺口
 
-1. 两把 key **本身不带 passphrase**（NixOS 激活时 sops-nix 要自动解密，加了就开不了机），所以归档加密是唯一保护层。
-2. 归档 passphrase 一旦忘记，三份副本全部作废 —— 这是这套方案唯一不可恢复的点。
-3. 建议每半年做一次恢复演练：从 R2 拉回归档、解密、比对公钥指纹，确认可用。
+1. 两个归档的口令是单点；忘记口令 = 两份副本作废。
+2. 私有 `nix-secrets` 仓和 agenix 仍是 X25519，未 PQ 化；它们的 SSH 派生 key 仍会被未来量子计算机威胁。
+3. **git 历史**里的旧 X25519 密文不会因为 cutover 消失。未来量子计算机仍能解出旧值；cutover 后必须轮换真实凭据（API token、密码等），否则 PQ 只保护新写入。URL、bucket 名这类非凭据不用换。
+4. 旧 key 备份 `~/.config/sops/age/keys.txt.pre-pq-*` 在 cutover 验证完成后删除。
+5. 建议每半年做一次恢复演练：从 R2/U 盘拉回归档、解密、`age-keygen -y` 对照 `PUBKEYS.txt`。
 
 ## 8. 相关文件
 
@@ -234,6 +266,8 @@ R2 凭据存在 clan vars（`cloudflare-r2/*`，取用方式见 3.3）。**bucke
 |---|---|
 | `modules/nixos/sops/default.nix` | NixOS 级 sops key 与 secrets 声明 |
 | `modules/home/sops/default.nix` | home 级 sops key 与模板 |
-| `clan/zen14.nix` | clan vars generator 定义（18 组） |
-| `~/.sops.yaml` | sops 的 creation_rules（zen14 / nova13 的 recipient） |
-| `~/codeWorkspace/nix-secrets/secrets.nix` | agenix 的 recipients 映射 |
+| `clan/zen14.nix` | clan vars generator 定义 |
+| `.sops.yaml` | `systems/**` 的 PQ recipients |
+| `sops/machines/zen14/key.json` | zen14 host PQ 公钥 |
+| `sops/users/jojo/key.json` | jojo@zen14 / jojo@nova13 PQ 公钥 |
+| `~/codeWorkspace/nix-secrets/secrets.nix` | agenix 的 recipients 映射（仍 X25519） |
