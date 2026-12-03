@@ -64,6 +64,8 @@ in
     pkgs.aliyun-cli
     pkgs.openbao
     inputs.clan-core.packages.${pkgs.system}.clan-cli
+    # sops/clan 手工 rekey、PQ key 备份校验用（提供 age 与 age-keygen）
+    pkgs.age
   ];
 
   programs.k9s = {
