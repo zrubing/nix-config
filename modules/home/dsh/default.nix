@@ -1492,6 +1492,15 @@ in
         ++ lib.optional cfg.plugins.tui.enable dshTui
         ++ lib.optional cfg.plugins.acp.enable dshAcp;
 
+      # 系统 profile 里还留着一份旧 dsh（要等系统层 switch 才换成这一份）。旧
+      # wrapper 在任何不带 `--profile` 的调用（`dsh --help` 也算）都会用旧模板
+      # 重播**所有** profile，把 nix-web 的 dsh-mcp-btwy / dsh-session-grep 抹掉
+      # ——2026-12-04 实测：Hermes 的 terminal 跑了一次 `dsh --help`，nix-web 的
+      # package.json 被退回旧清单，/mcp 端点随之消失。~/.local/bin 在交互 shell
+      # 与 gateway 的 PATH 里都排在系统 profile 前面，这里放一个指向本代 dsh 的
+      # 软链，先遮住旧 wrapper；系统 switch 后两份指向同一个包，无副作用。
+      home.file.".local/bin/dsh".source = "${dshPackage}/bin/dsh";
+
       # 文本/源码文件默认用 emacs（用户默认 editor）打开。dsh-web 服务现带
       # WAYLAND_DISPLAY（has_display=true），xdg-open 走 mime 查找而非 BROWSER 兜底；
       # 而 emacsclient.desktop 的 Exec 是 --create-frame，在无 tty 的服务里报
