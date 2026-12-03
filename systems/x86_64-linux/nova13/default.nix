@@ -401,7 +401,11 @@ in
     '';
   };
 
+  # nova13 的 NixOS 与 home sops 统一用 jojo 的用户 key（不像 zen14 那样
+  # host/user 分家），所以 PQ key 也指向用户 keyring，覆盖共享 NixOS 模块
+  # 里的 /var/lib/sops-nix/pq-key.txt（那是 zen14 的 host PQ 路径）。
   sops.age.sshKeyPaths = [ "/home/jojo/.ssh/id_ed25519" ];
+  sops.age.keyFile = lib.mkForce "/home/jojo/.config/sops/age/keys.txt";
   sops.secrets."multica/JWT_SECRET".sopsFile = ./secrets/multica.yaml;
   sops.secrets."multica/POSTGRES_PASSWORD".sopsFile = ./secrets/multica.yaml;
   # Lark/Feishu Bot 凭据的落库加密键；缺失时后端禁用该集成。

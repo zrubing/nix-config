@@ -18,7 +18,12 @@ in
   };
 
   config = mkIf cfg.enable {
+    # X25519 身份：仍用于解密私有 nix-secrets 仓里尚未 PQ 化的文件。
     sops.age.sshKeyPaths = [ "/home/${username}/.ssh/id_ed25519" ];
+
+    # PQ 混合身份：与 NixOS 侧分开（个人 key vs host key）。该文件同时是
+    # sops/clan CLI 的默认 keyring，便于手工 `clan vars get/set`。
+    sops.age.keyFile = "/home/${username}/.config/sops/age/keys.txt";
 
     sops.secrets."anthropic/base_url" = {
       sopsFile = "${mysecrets}/secrets/env.yaml";

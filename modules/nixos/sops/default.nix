@@ -8,7 +8,13 @@ let
 in
 {
 
+  # X25519 身份：仍用于解密私有 nix-secrets 仓里尚未 PQ 化的文件。
   sops.age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
+
+  # PQ 混合身份（ML-KEM-768 + X25519）：本仓库 systems/** 与 clan vars 的
+  # 密文已按 age1pq1 收件人加密。key 文件由装机/恢复流程带外放入，0600 root；
+  # 不能用 sops.age.generateKey（它只会生成 X25519）。
+  sops.age.keyFile = "/var/lib/sops-nix/pq-key.txt";
 
   # 注意：新增 EasyTier 网络需要同时在两处声明：
   #   1. 这里（sops.secrets.* 声明 SOPS 解密哪些 key）
