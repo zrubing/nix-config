@@ -1,0 +1,225 @@
+# Hermes Agent：jojo 的 CLI + 常驻 gateway（Telegram 等）。
+#
+# 为什么是 home 模块而不是系统服务：hermes 的会话/凭据/技能都在 `~/.hermes`，
+# 它要和 dsh / multica / pi 共用同一个 `jojo` 身份与 home（`~/.codex`、`~/.pi`
+# 的运行时也在这里）。系统级跑一个专用用户反而意味着同一台机器两套凭据、两套
+# 状态。作为 user service 还顺带拿到三件事：随 linger 开机自启、`systemctl --user`
+# 直接管、日志进用户 journal（不再需要 /var/log 的 0700 目录 + polkit 规则）。
+#
+# 凭据：统一走 sops 模板 `~/.config/hermes.env`（0400）——
+#   OPENAI_BASE_URL / OPENAI_API_KEY  = relay 网关（与 dsh 的 deepseek-relay 同一个
+#                                       端点、同一把 RELAY_API_KEY，hermes 侧用它的
+#                                       "custom" provider 读这两个标准变量）；
+#   DSH_MCP_TOKEN                     = dsh-mcp-btwy 端点令牌（dsh-mcp 模块同一份
+#                                       clan var）。
+#
+# 模型与 MCP 配置：`~/.hermes/config.yaml` 是 hermes 的运行时状态（它会写回），
+# 不能用 home.file 托管。所以由一个 oneshot user service 在 sops 渲染之后做幂等
+# merge（`hermes-config.service`），gateway 排在它后面启动。这样 config 里的
+# base_url / token 永远来自解密后的 env，不进 nix store，也不会被 activation 的
+# 顺序问题漏掉（home.activation 早于 sops-nix.service，见 dsh 模块的同款注释）。
+{
+  config,
+  lib,
+  pkgs,
+  inputs,
+  namespace,
+  ...
+}:
+let
+  cfg = config.${namespace}.modules.hermes;
+  system = pkgs.stdenv.hostPlatform.system;
+  hermesPackage = inputs.llm-agents.packages.${system}.hermes-agent;
+
+  # 模型清单的单一事实源：与 dsh 的 llm-pi-ai、pi 的 models.json 同一个
+  # modules/home/llm-routes/routes.nix（同一个 relay 端点、同一把 RELAY_API_KEY）。
+  # 这里只取共用端点/key 的两条路由；要加别的路由（opencode-free 等）就加进这个
+  # 列表，provider 条目与可选模型自动跟随。
+  llmRoutes = import ../llm-routes/routes.nix { inherit lib; };
+  routes = [
+    llmRoutes.deepseekRelay
+    llmRoutes.relay
+  ];
+
+  # cfg.model 写作 `<route>/<model-id>`。求值期校验：route 和 model 都必须在
+  # routes 清单里，写错直接报错，而不是运行期 404/401。
+  modelParts = lib.splitString "/" cfg.model;
+  providerName = builtins.head modelParts;
+  modelId = lib.concatStringsSep "/" (builtins.tail modelParts);
+  selectedRoute = lib.findFirst (r: r.name == providerName)
+    (throw "hermes: model '${cfg.model}' 的 provider '${providerName}' 不在 llm-routes 里；可用：${lib.concatStringsSep ", " (map (r: r.name) routes)}")
+    routes;
+  selectedModel = lib.findFirst (m: m.id == modelId)
+    (throw "hermes: ${providerName} 下没有模型 '${modelId}'；可用：${lib.concatStringsSep ", " (map (m: m.id) selectedRoute.models)}")
+    selectedRoute.models;
+
+  # Hermes 的 custom_providers 条目（name/base_url/key_env/models）。base_url 由
+  # merge 时统一填入 DEEPSEEK_RELAY_BASE_URL（sops 值，不能进 store）；models 的
+  # 元数据取 llm-routes 已校验过的 contextWindow/maxTokens，Hermes 用它显示上下文
+  # 与容量，而不是回落到默认值或现场探测。
+  providerEntries = map (r: {
+    name = r.name;
+    base_url = "";
+    key_env = r.apiKeyEnv;
+    models = map (m: {
+      id = m.id;
+      context_length = m.contextWindow;
+      max_tokens = m.maxTokens;
+    }) r.models;
+  }) routes;
+  providersFile = pkgs.writeText "hermes-custom-providers.json" (builtins.toJSON providerEntries);
+
+  # 交互式 CLI 与 gateway 共用：source 一次解密后的 env 再 exec 原二进制。
+  # env 文件缺席时不报错（首轮 activation 前 `hermes --version` 仍可用）。
+  hermesWrapped = pkgs.writeShellScriptBin "hermes" ''
+    if [ -r ${config.sops.templates."hermes.env".path} ]; then
+      set -a
+      . ${config.sops.templates."hermes.env".path}
+      set +a
+    fi
+    exec ${lib.getExe hermesPackage} "$@"
+  '';
+
+  # config.yaml 的幂等 merge：只碰 model / custom_providers / mcp_servers.dsh，
+  # 其它键（channel、approvals、toolsets、…）原样保留。
+  #
+  # token 直接写进 config.yaml（0600）而不是 `''${DSH_MCP_TOKEN}` 引用：hermes 的
+  # `${VAR}` 替换只承诺在 MCP transport 的 command/args/url/headers 上生效，而
+  # 模型侧 base_url 没有同名机制。轮换 token 后 `systemctl --user restart
+  # hermes-config hermes-gateway` 即可（config 只在启动时 merge 一次）。
+  mergeConfig = pkgs.writeShellApplication {
+    name = "hermes-config-merge";
+    runtimeInputs = with pkgs; [
+      coreutils
+      yq-go
+    ];
+    text = ''
+      cfg="''${HERMES_HOME:-$HOME/.hermes}/config.yaml"
+      : "''${DEEPSEEK_RELAY_BASE_URL:?DEEPSEEK_RELAY_BASE_URL missing (hermes.env)}"
+      : "''${DSH_MCP_TOKEN:?DSH_MCP_TOKEN missing (hermes.env)}"
+      mkdir -p "$(dirname "$cfg")"
+      [ -f "$cfg" ] || printf '{}\n' > "$cfg"
+      yq -i '
+        .model.provider = strenv(HERMES_PROVIDER) |
+        .model.default = strenv(HERMES_MODEL) |
+        .model.base_url = strenv(DEEPSEEK_RELAY_BASE_URL) |
+        .custom_providers = (load("${providersFile}") | map(.base_url = strenv(DEEPSEEK_RELAY_BASE_URL))) |
+        .mcp_servers.dsh.url = "http://127.0.0.1:3080/mcp" |
+        .mcp_servers.dsh.headers.Authorization = ("Bearer " + strenv(DSH_MCP_TOKEN))
+      ' "$cfg"
+    '';
+  };
+in
+{
+  options.${namespace}.modules.hermes = {
+    enable = lib.mkEnableOption "Hermes Agent CLI + gateway (Telegram etc.) as a user service";
+
+    gateway.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Run the Hermes messaging gateway as a systemd user service.";
+    };
+
+    model = lib.mkOption {
+      type = lib.types.str;
+      default = "deepseek-relay/deepseek-flash";
+      example = "relay/claude-opus-5-5";
+      description = ''
+        Hermes 的声明式默认模型，写作 `<route>/<model-id>`。
+        route/model 必须出现在 modules/home/llm-routes/routes.nix（与 dsh、pi
+        同一份清单）；写错在求值期报错。运行期用 `/model` 临时切换，但
+        `hermes-config` 重启会回到这里声明的值。
+      '';
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    home.packages = [ hermesWrapped ];
+
+    # CLI 的即时可达路径：home.packages 在 NixOS 的 `useUserPackages` 下要等
+    # **系统层** switch 才进 /etc/profiles/per-user/jojo；在那之前系统 profile
+    # 里还留着一份旧 hermes wrapper（source 旧的 hermes-agent.env）。~/.local/bin
+    # 由 .bashrc 前置、multica 的 PATH 也包含它，所以这里放一个指向新 wrapper 的
+    # 软链，先遮住旧的；系统 switch 后两份指向同一个 wrapper，无副作用。
+    home.file.".local/bin/hermes".source = "${hermesWrapped}/bin/hermes";
+
+    # 这些变量同源：base_url/api_key 与 dsh 的 relay 路由共用 clan vars；
+    # token 与 dsh-mcp-btwy 的端点行共用 clan var。文件 0400，只有 jojo 可读。
+    # DEEPSEEK_RELAY_BASE_URL / RELAY_API_KEY 是 llm-routes 里路由声明的 env 名；
+    # OPENAI_* 保留给 hermes 的 "custom" 兜底路径（同一组值）。
+    sops.templates."hermes.env" = {
+      path = "${config.home.homeDirectory}/.config/hermes.env";
+      mode = "0400";
+      content = ''
+        DEEPSEEK_RELAY_BASE_URL=${config.sops.placeholder."deepseek-relay/base_url"}
+        RELAY_API_KEY=${config.sops.placeholder."relay/api_key"}
+        OPENAI_BASE_URL=${config.sops.placeholder."deepseek-relay/base_url"}
+        OPENAI_API_KEY=${config.sops.placeholder."relay/api_key"}
+        DSH_MCP_TOKEN=${config.sops.placeholder."dsh-mcp/token"}
+      '';
+    };
+
+    # 先 merge config、再起 gateway。sops-nix.service 是 Type=oneshot，负责把
+    # 模板渲染到 ~/.config/sops-nix/secrets/rendered；不显式排序时 gateway 会
+    # 先启动、读到一份没有 relay 端点的 config（dsh 侧同款坑）。
+    systemd.user.services.hermes-config = {
+      Unit = {
+        Description = "Render Hermes model/MCP config from sops env";
+        After = [ "sops-nix.service" ];
+        Wants = [ "sops-nix.service" ];
+      };
+      Install.WantedBy = [ "default.target" ];
+      Service = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        Environment = [
+          "HERMES_HOME=%h/.hermes"
+          # 求值期已校验过的默认路由/模型（selectedRoute/selectedModel 在这里被
+          # 强制求值，写错会在 build 阶段报错而不是运行期 404）。
+          "HERMES_PROVIDER=${selectedRoute.name}"
+          "HERMES_MODEL=${selectedModel.id}"
+        ];
+        EnvironmentFile = "-%h/.config/hermes.env";
+        ExecStart = "${lib.getExe mergeConfig}";
+      };
+    };
+
+    systemd.user.services.hermes-gateway = lib.mkIf cfg.gateway.enable {
+      Unit = {
+        Description = "Hermes Agent gateway (Telegram etc.)";
+        After = [
+          "network-online.target"
+          "sops-nix.service"
+          "hermes-config.service"
+        ];
+        Wants = [
+          "network-online.target"
+          "sops-nix.service"
+        ];
+        Requires = [ "hermes-config.service" ];
+      };
+      Install.WantedBy = [ "default.target" ];
+      Service = {
+        Type = "simple";
+        ExecStart = "${hermesWrapped}/bin/hermes gateway run";
+        Environment = [
+          "HERMES_HOME=%h/.hermes"
+          # gateway 的 terminal 工具与 MCP 子进程都从这里找二进制；systemd user
+          # service 默认 PATH 不含用户/系统 profile。~/.local/bin 排最前：里面
+          # 有 dsh / hermes 两个指向本代包的软链，必须先于系统 profile 里那份
+          # 旧 dsh（旧 wrapper 会用旧模板重播 profile，见 dsh 模块同款注释）。
+          "PATH=%h/.local/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+          # Hermes 的 nix 包默认不含 telegram extra；原系统服务就是这么补的，
+          # Telegram 平台导入依赖它（见 3ac4c8a）。
+          "PYTHONPATH=${pkgs.python3Packages.python-telegram-bot}/${pkgs.python3.sitePackages}"
+        ];
+        # Telegram 等平台凭据仍由 hermes 自己维护在 ~/.hermes/.env（0600）；
+        # 缺失时不阻断启动（由 hermes 决定哪些平台可跑）。
+        EnvironmentFile = "-%h/.hermes/.env";
+        Restart = "always";
+        RestartSec = 5;
+        UMask = "0077";
+      };
+    };
+  };
+}

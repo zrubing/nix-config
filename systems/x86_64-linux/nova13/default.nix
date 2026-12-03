@@ -8,14 +8,6 @@
   ...
 }:
 let
-  hermesPackage = inputs.llm-agents.packages.${system}.hermes-agent;
-  hermesWrapped = pkgs.writeShellScriptBin "hermes" ''
-    set -a
-    . ${config.sops.templates."hermes-agent.env".path}
-    set +a
-
-    exec ${lib.getExe hermesPackage} "$@"
-  '';
   piPackage = inputs.llm-agents.packages.${system}.pi;
   mysecrets = inputs.mysecrets;
 
@@ -42,6 +34,10 @@ in
       # 会被 concat 成双份（enable 等布尔幂等所以之前没暴露）。
       {
         home.sessionVariables.KUBECONFIG = "/home/jojo/.kube/config-k0s.yml";
+        # Hermes Agent：CLI + Telegram gateway，作为 jojo 的 user service
+        # （见 modules/home/hermes）。只给 jojo：extraOptions 同时喂给 hiar，
+        # 两个 gateway 会用同一个 bot token 抢同一个 Telegram 更新。
+        internal.modules.hermes.enable = true;
         home.activation.configureMultica = inputs.home-manager.lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         config_file="$HOME/.multica/config.json"
         mkdir -p "$(dirname "$config_file")"
@@ -112,19 +108,6 @@ in
       group = "users";
       extraGroups = [
         "wheel"
-        "networkmanager"
-        "docker"
-        "podman"
-      ];
-      initialPassword = "test";
-    };
-
-    "hermes-agent" = {
-      isNormalUser = true;
-      createHome = true;
-      home = "/home/hermes-agent";
-      group = "users";
-      extraGroups = [
         "networkmanager"
         "docker"
         "podman"
@@ -426,8 +409,6 @@ in
       workspace_id = "82c1d452-2c71-4c29-bce8-4585c000b104";
     };
   };
-  sops.secrets."anthropic/base_url".sopsFile = "${mysecrets}/secrets/env.yaml";
-  sops.secrets."anthropic/api_key".sopsFile = "${mysecrets}/secrets/env.yaml";
   sops.secrets."deepseek/api_key".sopsFile = "${mysecrets}/secrets/env.yaml";
   sops.secrets."zhipu/api_key".sopsFile = "${mysecrets}/secrets/env.yaml";
   sops.secrets."alphavantage/api_key".sopsFile = "${mysecrets}/secrets/env.yaml";
@@ -442,18 +423,7 @@ in
     '';
   };
 
-  sops.templates."hermes-agent.env" = {
-    owner = "hermes-agent";
-    group = "users";
-    mode = "0440";
-    content = ''
-      DEEPSEEK_API_KEY=${config.sops.placeholder."deepseek/api_key"}
-      GLM_API_KEY=${config.sops.placeholder."zhipu/api_key"}
-    '';
-  };
-
   environment.systemPackages = [
-    hermesWrapped
     piPackage
     multicaPackage
     larkCli
@@ -568,12 +538,6 @@ in
     ];
   };
 
-  environment.etc."profile.d/hermes-agent-sslkeylog.sh".text = ''
-    if [ "''${USER:-}" = "hermes-agent" ]; then
-      export SSLKEYLOGFILE=/home/hermes-agent/.ssl-key.log
-    fi
-  '';
-
   systemd.tmpfiles.rules = [
     "d /etc/k0s 0755 root root -"
     "d /opt/local-path-provisioner 0777 root root -"
@@ -582,14 +546,6 @@ in
     "d /opt/local-path-provisioner/woodpecker-cache/npm-cache 0777 root root -"
     "d /opt/local-path-provisioner/woodpecker-cache/mvn-cache 0777 root root -"
     "d /opt/local-path-provisioner/woodpecker-cache/maven-target-cache 0777 root root -"
-    "d /home/hermes-agent/.hermes 0750 hermes-agent users -"
-    "d /home/hermes-agent/.hermes/logs 0750 hermes-agent users -"
-    "f /home/hermes-agent/.hermes/.env 0640 hermes-agent users -"
-    "d /home/hermes-agent/.codex 0700 hermes-agent users -"
-    "d /home/hermes-agent/.pi 0700 hermes-agent users -"
-    "f /home/hermes-agent/.ssl-key.log 0600 hermes-agent users -"
-    "d /var/log/hermes-gateway-hermes-agent 0700 hermes-agent users -"
-    "f /var/log/hermes-gateway-hermes-agent/gateway.log 0600 hermes-agent users -"
     # 开启 jojo 的 user lingering：user manager 常驻，multica-daemon 等 user service
     # 才能开机自启、且不随 SSH session 断开而被清理。等价于 `loginctl enable-linger jojo`。
     "f /var/lib/systemd/linger/jojo 0644 root root -"
@@ -640,49 +596,6 @@ in
       Persistent = true;
     };
   };
-
-  systemd.services.hermes-gateway-hermes-agent = {
-    description = "Hermes gateway daemon for hermes-agent";
-    wantedBy = [ "multi-user.target" ];
-    wants = [ "network-online.target" ];
-    after = [ "network-online.target" ];
-    path = [
-      piPackage
-    ];
-    serviceConfig = {
-      Type = "simple";
-      User = "hermes-agent";
-      Group = "users";
-      WorkingDirectory = "/home/hermes-agent";
-      Environment = [
-        "HOME=/home/hermes-agent"
-        "HERMES_HOME=/home/hermes-agent/.hermes"
-        "SSLKEYLOGFILE=/home/hermes-agent/.ssl-key.log"
-        "PYTHONPATH=${pkgs.python3Packages.python-telegram-bot}/${pkgs.python3.sitePackages}"
-      ];
-      EnvironmentFile = "-/home/hermes-agent/.hermes/.env";
-      ExecStart = "${hermesWrapped}/bin/hermes gateway run";
-      Restart = "always";
-      RestartSec = 5;
-      UMask = "0077";
-      # Write logs to a dedicated file so hermes-agent can read without broad journal permissions.
-      StandardOutput = "append:/var/log/hermes-gateway-hermes-agent/gateway.log";
-      StandardError = "append:/var/log/hermes-gateway-hermes-agent/gateway.log";
-    };
-  };
-
-  security.polkit.extraConfig = ''
-    polkit.addRule(function(action, subject) {
-      if (
-        subject.user == "hermes-agent" &&
-        action.id == "org.freedesktop.systemd1.manage-units" &&
-        action.lookup("unit") == "hermes-gateway-hermes-agent.service" &&
-        ["start", "stop", "restart"].indexOf(action.lookup("verb")) >= 0
-      ) {
-        return polkit.Result.YES;
-      }
-    });
-  '';
 
   networking.networkmanager.enable = true;
 
