@@ -252,13 +252,46 @@ cat PUBKEYS.txt   # 只含公钥，恢复后对照
 
 **必须记住的**：两个归档的 age passphrase。它们与 GPG passphrase、LUKS passphrase 相互独立，**不要和归档存在一起**。
 
-## 7. 仍然存在的缺口
+## 7. 迁移收尾：行动项与残余风险
 
-1. 两个归档的口令是单点；忘记口令 = 两份副本作废。
-2. 私有 `nix-secrets` 仓和 agenix 仍是 X25519，未 PQ 化；它们的 SSH 派生 key 仍会被未来量子计算机威胁。
-3. **git 历史**里的旧 X25519 密文不会因为 cutover 消失。未来量子计算机仍能解出旧值；cutover 后必须轮换真实凭据（API token、密码等），否则 PQ 只保护新写入。URL、bucket 名这类非凭据不用换。
-4. 旧 key 备份 `~/.config/sops/age/keys.txt.pre-pq-*` 在 cutover 验证完成后删除。
-5. 建议每半年做一次恢复演练：从 R2/U 盘拉回归档、解密、`age-keygen -y` 对照 `PUBKEYS.txt`。
+> 只放两类东西：**必须有人做、不做会腐烂的一次性动作**（7.1），和**做不完、只能定期复核的残余风险**（7.2）。
+> 能写成代码约束的不进这两类——它们在 7.3 挂号，由机制而不是记忆保证。
+
+### 7.1 行动项（做完打勾，勾完删行）
+
+- [ ] **轮换真实凭据。** cutover 只保护新写入；`git log` 里的旧 X25519 密文仍能解出同一批值，值不换等于没迁。
+  - 范围：`vars/per-machine/zen14/**` 里所有凭据类值（access key、API token、JWT secret、密码）。
+  - 不换：URL、bucket 名、endpoint、region 这类非凭据。
+  - 验收：每个 generator 的新值产生时间晚于 cutover 提交，且旧密文解出的值不再能登录任何在线服务。
+- [ ] **删除 cutover 前的旧 key 备份。** `~/.config/sops/age/keys.txt.pre-pq-*` 是旧 X25519 身份，留着等于给 `git log` 里的旧密文配了一把钥匙。确认新流程可解后立即删除。
+- [ ] **迁移根密钥**（按顺序，每步单独验收）：
+  1. 私有 `nix-secrets` 仓的 `secrets/env.yaml`——含跨机共享的 `network_secret` 与第三方 key，寿命以年计，是当前最大的暴露面。
+  2. agenix 的 `*.age`——外层仍是 SSH 派生 X25519。
+  3. SSH host key 与 personal key——上面两者的信任根，最后迁，代价最高。
+  - 验收：每步完成后，对应仓库的 metadata 里不再有 `age1` X25519 stanza。
+
+### 7.2 残余风险（做不完，只复核）
+
+| 风险 | 为什么消不掉 | 复核节奏 |
+|---|---|---|
+| `pq-keys-backup` 的口令是单点 | 口令只能靠记忆或离线纸质；存在任何机器上都会削弱它 | 每次演练时确认还能想起 |
+| `age-keygen -pq` 实现年轻（2025-11 引入） | hybrid 防的是密码分析，不是实现 bug；兜底只有归档和 git 历史里的旧密文 | 每次升级 sops / age 时扫一眼上游 issue |
+| 归档从未验证过能否恢复 | 只有演练能证明，读代码证明不了 | 每半年：拉回归档 → 解密 → `age-keygen -y` 对照 `PUBKEYS.txt` |
+| 私有仓与 agenix 仍 X25519 | 迁移进行中 | 随 7.1 第三项推进自动消失 |
+
+### 7.3 结构性修复（挂代码，不占人工待办）
+
+> 这三条**不进待办**：待办会腐烂，约束不会。落点写在这里，是为了让它们在代码里缺席时能被发现。
+
+1. **`vars/**` 没有 creation rule。** `sops -e` / `sops updatekeys` 直接报 `no matching creation rules found`；收件人事实上有两个真源（`.sops.yaml` 管 `systems/**`，`sops/**/key.json` 管 `vars/**`），漂移是静默的。
+   - 落点：`.sops.yaml` 增 `^vars/` 规则，或 `scripts/check-sops-recipients.sh` 做集合比对。
+   - 现状：未落地。
+2. **sops 版本下限。** `age1pq1` 只有 sops ≥ 3.13 认；nixpkgs 一退版，崩在开机激活路径上，是最坏的失败模式。
+   - 落点：`flake.nix` 断言 + CI 一条“用测试 key 解 PQ 样本”的 smoke test。
+   - 现状：未落地。
+3. **nova13 的 system secrets 依赖 `/home/jojo`。** system 级激活与 home 挂载时序耦合；`/home` 若是单独加密卷，开机会卡住。
+   - 落点：host PQ key 放 `/var/lib/sops-nix/`，与 zen14 对齐。
+   - 现状：未落地。
 
 ## 8. 相关文件
 
@@ -267,7 +300,7 @@ cat PUBKEYS.txt   # 只含公钥，恢复后对照
 | `modules/nixos/sops/default.nix` | NixOS 级 sops key 与 secrets 声明 |
 | `modules/home/sops/default.nix` | home 级 sops key 与模板 |
 | `clan/zen14.nix` | clan vars generator 定义 |
-| `.sops.yaml` | `systems/**` 的 PQ recipients |
+| `.sops.yaml` | `systems/**` 的 PQ recipients（**无 `vars/` 规则**，见 7.3） |
 | `sops/machines/zen14/key.json` | zen14 host PQ 公钥 |
 | `sops/users/jojo/key.json` | jojo@zen14 / jojo@nova13 PQ 公钥 |
 | `~/codeWorkspace/nix-secrets/secrets.nix` | agenix 的 recipients 映射（仍 X25519） |
