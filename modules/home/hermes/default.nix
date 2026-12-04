@@ -80,13 +80,27 @@ let
     exec ${lib.getExe hermesPackage} "$@"
   '';
 
-  # config.yaml 的幂等 merge：只碰 model / custom_providers / mcp_servers.dsh，
-  # 其它键（channel、approvals、toolsets、…）原样保留。
+  # DSH 的 DeepSeek 服务端搜索包成 MCP 工具，挂到 hermes 的工具表里（`mcp_servers.dsh-search`）。
+  #
+  # 为什么不直接连 DSH 的 /mcp：那条端点只发布会话编排工具，web_search 是模型侧工具，
+  # 不在协议面上。这个包是独立进程：不要求 dsh-web 在跑，也不跟它共端点；协议细节
+  # 复用 runtime 里的 DeepSeekSearchProvider（见 pkgs/dsh-search-mcp）。
+  searchMcp = import ../../../pkgs/dsh-search-mcp {
+    inherit lib inputs system;
+  };
+
+  # config.yaml 的幂等 merge：只碰 model / custom_providers / mcp_servers.dsh /
+  # mcp_servers.dsh-search，其它键（channel、approvals、toolsets、…）原样保留。
   #
   # token 直接写进 config.yaml（0600）而不是 `''${DSH_MCP_TOKEN}` 引用：hermes 的
   # `${VAR}` 替换只承诺在 MCP transport 的 command/args/url/headers 上生效，而
   # 模型侧 base_url 没有同名机制。轮换 token 后 `systemctl --user restart
   # hermes-config hermes-gateway` 即可（config 只在启动时 merge 一次）。
+  #
+  # `dsh-search` 这条反过来**故意**留 `''${...}` 字面量：hermes 给 stdio MCP 子进程的
+  # 是过滤后的环境（safe keys + 这里的 env 表），不显式转发就拿不到 relay 端点与 key；
+  # 而由 hermes 在 spawn 时展开，意味着 key 永远不落进 config.yaml —— 只活在 0400 的
+  # hermes.env 和子进程环境里。
   mergeConfig = pkgs.writeShellApplication {
     name = "hermes-config-merge";
     runtimeInputs = with pkgs; [
@@ -96,16 +110,22 @@ let
     text = ''
       cfg="''${HERMES_HOME:-$HOME/.hermes}/config.yaml"
       : "''${DEEPSEEK_RELAY_BASE_URL:?DEEPSEEK_RELAY_BASE_URL missing (hermes.env)}"
+      : "''${RELAY_API_KEY:?RELAY_API_KEY missing (hermes.env)}"
       : "''${DSH_MCP_TOKEN:?DSH_MCP_TOKEN missing (hermes.env)}"
       mkdir -p "$(dirname "$cfg")"
       [ -f "$cfg" ] || printf '{}\n' > "$cfg"
+      # 下面 yq 表达式里的 `''${...}` 是 hermes 的占位符，故意不让 shell 展开。
+      # shellcheck disable=SC2016
       yq -i '
         .model.provider = strenv(HERMES_PROVIDER) |
         .model.default = strenv(HERMES_MODEL) |
         .model.base_url = strenv(DEEPSEEK_RELAY_BASE_URL) |
         .custom_providers = (load("${providersFile}") | map(.base_url = strenv(DEEPSEEK_RELAY_BASE_URL))) |
         .mcp_servers.dsh.url = "http://127.0.0.1:3080/mcp" |
-        .mcp_servers.dsh.headers.Authorization = ("Bearer " + strenv(DSH_MCP_TOKEN))
+        .mcp_servers.dsh.headers.Authorization = ("Bearer " + strenv(DSH_MCP_TOKEN)) |
+        .mcp_servers.["dsh-search"].command = "${searchMcp.package}/bin/dsh-search-mcp" |
+        .mcp_servers.["dsh-search"].env.DEEPSEEK_RELAY_BASE_URL = "''${DEEPSEEK_RELAY_BASE_URL}" |
+        .mcp_servers.["dsh-search"].env.RELAY_API_KEY = "''${RELAY_API_KEY}"
       ' "$cfg"
     '';
   };

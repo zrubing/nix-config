@@ -385,6 +385,14 @@
         system = "x86_64-linux";
         mcpEntries = "";
       };
+
+      # hermes 侧那个「DSH 搜索包成 MCP 工具」的包与它的端到端测试。模块里 import 的
+      # 是同一个入口（modules/home/hermes），这里只把它暴露成 flake 输出便于单独构建。
+      dshSearchMcp = import ./pkgs/dsh-search-mcp {
+        lib = inputs.nixpkgs.lib;
+        inherit inputs;
+        system = "x86_64-linux";
+      };
     in
     snowfall
     // {
@@ -396,10 +404,12 @@
       packages.x86_64-linux = (snowfall.packages.x86_64-linux or { }) // {
         dsh-tool-pi-process = dshLocalForTests.toolPiProcess;
         dsh-web-search-route = dshLocalForTests.webSearchRoute;
+        dsh-search-mcp = dshSearchMcp.package;
       };
       checks.x86_64-linux = (snowfall.checks.x86_64-linux or { }) // {
         dsh-pi-process = dshLocalForTests.piProcessTest;
         dsh-web-search-route = dshLocalForTests.webSearchRouteTest;
+        dsh-search-mcp = dshSearchMcp.test;
       };
 
       # 官方形态通用入口：nix run .#clan -- secrets|vars|...
