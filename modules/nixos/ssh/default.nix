@@ -2,15 +2,41 @@
 let
   mysecrets = inputs.mysecrets;
   cfg = config.${namespace}.ssh;
+
+  # ── 机器间 SSH 信任（唯一事实源）─────────────────────────────────────
+  #
+  # 每台登记在表里的机器，自动接受表里**其它**机器的公钥 —— 双向信任由一张表
+  # 派生，而不是「A 的配置里抄一遍 B 的公钥」。
+  #
+  # 2026-12-04 之前就是后者：nova13 的系统配置里硬编码了 zen14 的公钥，zen14
+  # 那边一个字都没写（靠手写的 ~/.ssh/authorized_keys 撑着，里面只有它自己）。
+  # 于是 zen14 → nova13 通、nova13 → zen14 报 Permission denied，而且两台机器
+  # 的信任关系无法从代码里读出来。
+  #
+  # 公钥不是凭据（与本仓库既有的 nova13 authorizedKeys 条目同类），可入库。
+  hostPubKeys = {
+    zen14 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILMrn032wZrsH01z36zJLqXRIVDiXK9Xx0gNXVClMhbT rd@jojo";
+    nova13 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEx/6PhpyCzr4QWkw9Ou2iIuahQ0Zj70iGdaXnW0PiFy jojo@nixos";
+  };
+
+  # 只给登记在表里的机器发信任：没登记的（如 vm1/bootstrap）不会被凭空造出
+  # 一个用户来。optionalAttrs 返回 {} = 不产生任何定义，而 `users.users.jojo =
+  # {}` 会真的建一个用户。
+  peerKeys = lib.optionalAttrs (hostPubKeys ? ${config.networking.hostName}) {
+    ${cfg.user}.openssh.authorizedKeys.keys =
+      lib.mapAttrsToList (_: key: key)
+        (lib.removeAttrs hostPubKeys [ config.networking.hostName ]);
+  };
 in
 {
   options.${namespace}.ssh = {
-    agentKeyUser = lib.mkOption {
+    user = lib.mkOption {
       type = lib.types.str;
       default = "jojo";
       description = ''
-        读 agent-skills deploy key 的普通用户（root 另有一份 0400 的）。
-        ssh 只接受 owner 为 root 或当前用户的私钥，所以按用户各放一份。
+        本模块按普通用户落文件的那个用户名：agent-skills deploy key 的 owner
+        （root 另有一份 0400 的 —— ssh 只接受 owner 为 root 或当前用户的私钥），
+        以及机器间互信写进 authorized_keys 的目标用户。
       '';
     };
   };
@@ -51,9 +77,14 @@ in
     age.secrets.agent-skills-deploy-user = {
       file = "${mysecrets}/ssh/agent-skills-deploy.age";
       mode = "0400";
-      owner = cfg.agentKeyUser;
+      owner = cfg.user;
       group = "users";
     };
+
+    # 机器间互信：落成 /etc/ssh/authorized_keys.d/<user>（sshd 的
+    # AuthorizedKeysFile 含这个路径），与手写的 ~/.ssh/authorized_keys 并存。
+    # 自己的公钥不放进来 —— ssh 到自己走 loopback，不需要。
+    users.users = peerKeys;
 
     programs.ssh = {
       startAgent = true;

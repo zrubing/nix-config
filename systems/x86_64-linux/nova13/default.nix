@@ -98,9 +98,8 @@ in
         "video"
       ];
       initialPassword = "test";
-      openssh.authorizedKeys.keys = [
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILMrn032wZrsH01z36zJLqXRIVDiXK9Xx0gNXVClMhbT rd@jojo"
-      ];
+      # 机器间互信（zen14 的公钥）由 modules/nixos/ssh 的机器公钥表派生，
+      # 不在这里抄一遍 —— 抄一遍就是下次漂移（zen14 那边漏抄过一次）。
     };
 
     hiar = {
