@@ -81,7 +81,7 @@ let
     # 才会触发，短会话完全不参与（不花钱）。DeepSeek 官方未公布 TTL（只说长期不用的
     # 条目会自动清空），取保守端 1 小时：真实 TTL 更长只是少续几次，不会更贵（一次
     # 续命 ≈ 0.007/M × 前缀）。该字段在 routes.nix 的模型元数据里声明（pi 专有概念，
-    # dsh 侧无对应字段，与 cost 同）；没声明的模型（relay 的这三条）不参与保温。
+    # dsh 侧无对应字段，与 cost 同）；没声明的模型（relay 那几条）不参与保温。
     // lib.optionalAttrs (m ? promptCache) { inherit (m) promptCache; };
 
   piProviders = {
@@ -166,11 +166,12 @@ let
     cacheWarming = "streaming";
     # 每个模型的启动思考档（key = 精确的 provider/modelId，见 docs/settings.md）。
     # dsh 只有路由级单一默认档（relay 取 xhigh），做不到按模型分档；pi 用这里分：
-    # opus 默认 xhigh、fable 默认 medium、gemini 默认 high。
+    # opus 默认 xhigh、fable 默认 medium、gemini 默认 high、minimax-m4 默认 xhigh。
     modelThinkingLevels = {
       "relay/claude-opus-5-5" = "xhigh";
       "relay/claude-fable-5-2" = "medium";
       "relay/gemini-4-carbon" = "high";
+      "relay/minimax-m4" = "xhigh";
     };
     # —— settings.json 不支持 `providers` 键（pi 源码 Settings 接口无此字段），
     #    modelOverrides 已移到下方 piModelsOverlayJson，经 agenix merge 进 models.json

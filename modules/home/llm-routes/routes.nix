@@ -107,7 +107,7 @@ let
       };
     };
   };
-  # 三条 openai-completions 共用：网关是 OpenAI 兼容层，thinking 走
+  # relay 路由的 openai-completions 模型共用：网关是 OpenAI 兼容层，thinking 走
   # reasoning_effort；max_tokens 是它的字段名（探针见下）。
   openaiCompat = {
     thinkingFormat = "openai";
@@ -126,8 +126,10 @@ let
   #                      都 200（网关不校验模型上限），取 Vertex 值 65536
   #   claude-opus-5-5    anthropic slice：1M ctx / 128k output；effort low..max
   #   claude-fable-5-2   同上；定价 8/40（2026-11-09 发布）
+  #   minimax-m4         minimax 官方 slice（2026-12-03 发布）：1M ctx /
+  #                      262144 output；effort low..max；定价 0.8/3.1
   #
-  # 探针实测（2026-11-11，本 key）：
+  # 探针实测（2026-11-11，本 key，当时清单里的三个模型）：
   #   - 三个模型纯文本均 200；max_tokens 65536/131072 均被接受（网关不拒绝超过
   #     模型上限的值，所以上限一律取 models.dev 的数字）
   #   - gemini-4-carbon：不传 reasoning_effort 也会思考（thinking 默认开），
@@ -137,6 +139,15 @@ let
   #     无法从响应侧验证
   #   - 1x1 PNG 附件 200（三个模型都试过）
   #   - developer 角色 200；保守起见仍按 supportsDeveloperRole = false 走 system
+  #
+  # 探针实测（2026-12-04，本 key，minimax-m4）：
+  #   - 纯文本 200；max_tokens 262144 被接受（同上，网关不校验上限）
+  #   - reasoning_effort low/medium/high/xhigh/max 五档均 200，且同一难题下
+  #     usage.reasoning_tokens 都 > 0（406 / 3000 打到上限 / 511 / 872 / 512）
+  #     —— 与 anthropic slice 那两个不同，这里档位是真的接上了
+  #   - 1x1 纯红 PNG 探针 200，模型答「Red」（认图）
+  #   - 网关 /v1/models 里 id 就是 minimax-m4（上游是 OpenRouter 那层，
+  #     响应 model 字段回 minimax/minimax-m4，不影响路由内的 id）
   relayModelMeta = {
     "gemini-4-carbon" = {
       name = "Gemini 4 Carbon";
@@ -196,6 +207,28 @@ let
         output = 40;
         cacheRead = 0.2;
         cacheWrite = 10;
+      };
+    };
+    "minimax-m4" = {
+      name = "MiniMax M4";
+      contextWindow = 1000000;
+      maxTokens = 262144;
+      input = [ "text" "image" ];
+      reasoningEfforts = {
+        low = "low";
+        medium = "medium";
+        high = "high";
+        xhigh = "xhigh";
+        max = "max";
+      };
+      compat = openaiCompat;
+      # models.dev minimax 官方 slice：0.8 / 3.1，cache_read 0.05（无 cache_write
+      # 报价，按 0 处理）。与 claude 那两个不同，这个模型便宜，适合长跑批处理。
+      cost = {
+        input = 0.8;
+        output = 3.1;
+        cacheRead = 0.05;
+        cacheWrite = 0;
       };
     };
   };
@@ -312,8 +345,8 @@ in
   # 的差别只剩模型清单：
   #
   # 非 catalog 路由：pi-ai 没有这些 id 的内置条目，能力元数据只能在这里声明。
-  # 模型集合是**字面清单**而不是锁文件：本轮只要这三个 id（网关里还有
-  # gemini-4-argon、gemini-3.x、gpt-* 等）。要跟随网关清单时再迁到
+  # 模型集合是**字面清单**而不是锁文件：本轮只要这四个 id（网关里还有
+  # gemini-4-argon、gemini-3.x、gpt-*、qwen*、kimi-* 等）。要跟随网关清单时再迁到
   # models.lock.json，并补一条 autosync 描述符（见 pkgs/dsh-local 的
   # deepseek-relay 行）—— 那一步会给每条新 id 触发「缺元数据」的求值报错。
   relay = {
@@ -342,6 +375,9 @@ in
       })
       (relayModelMeta."claude-fable-5-2" // {
         id = "claude-fable-5-2";
+      })
+      (relayModelMeta."minimax-m4" // {
+        id = "minimax-m4";
       })
     ];
   };

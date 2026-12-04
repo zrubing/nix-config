@@ -1200,8 +1200,9 @@ let
         # 与 deepseek-relay 路由共用），仅模型清单不同。端点复用同一占位符，
         # activation 一次替换所有实例（见 home.activation.dshProfileProviders）。
         # 模型清单是 routes.nix 里的
-        # 字面声明（gemini-4-carbon / claude-opus-5-5 / claude-fable-5-2），
-        # 不跟 models.lock.json 对账；要跟随网关清单再补 autosync 描述符。
+        # 字面声明（gemini-4-carbon / claude-opus-5-5 / claude-fable-5-2 /
+        # minimax-m4），不跟 models.lock.json 对账；要跟随网关清单再补
+        # autosync 描述符。
         relay:
           apiKeyEnv: ${relayRoute.apiKeyEnv}
           displayName: ${relayRoute.displayName}
