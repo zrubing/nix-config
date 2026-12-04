@@ -70,6 +70,46 @@ let
   # 本机的实例列表；未登记的机器 = 不参与任何 ET 网络。
   myNetworks = etNetworksByHost.${hostName} or [ ];
 
+  # ── 机器间按主机名互访（/etc/hosts）───────────────────────────────────
+  #
+  # 两机之间没有 DNS：mDNS / LLMNR 是链路本地组播，过不了 ET 的三层 tun
+  # （nova13 上 `getent hosts zen14` 为空就是这个原因）。
+  #
+  # 所以主机名 → ET 地址必须落成 /etc/hosts，且地址**从上面的拓扑表派生**，
+  # 不在别处再抄一遍 IP —— 抄一遍就是下次漂移。
+  #
+  # 一个主机名只能映射一个地址，故要挑网络：取 peerNetworkPriority 里第一个
+  # **双方都在**的网络。ali 排在 sg-prod 前，因为 ali 正是为「zen14 ↔ nova13
+  # 互通」专门保留的（见 etNetworksByHost 的注释）；sg-prod 内两机互通要绕
+  # SG 网关（2026-12-04 实测 323~551ms，同路径 ali 93ms / 0% 丢包）。
+  peerNetworkPriority = [ "ali" "sg-prod" ];
+
+  myNetworkNames = map (n: n.network) myNetworks;
+
+  # 两台机器共同参与的网络名，按 peerNetworkPriority 的顺序过滤（过滤保持原序，
+  # 故结果天然按优先级排好）；没有共同网络 = 不互通。
+  sharedNetworkName =
+    peer:
+    let
+      theirs = map (n: n.network) peer;
+    in
+    lib.findFirst
+      (name: lib.elem name myNetworkNames && lib.elem name theirs)
+      null
+      peerNetworkPriority;
+
+  peerHosts = lib.foldlAttrs (
+    acc: peer: nets:
+    let
+      name = sharedNetworkName nets;
+      net = if name == null then null else lib.findFirst (n: n.network == name) null nets;
+    in
+    if peer == hostName || net == null then
+      acc
+    else
+      acc // { ${net.ipv4} = (acc.${net.ipv4} or [ ]) ++ [ peer ]; }
+  ) { } etNetworksByHost;
+
   # 端口不重叠校验 —— 同一台机器内两两比较。
   # 放在求值阶段：配错网络时 `nixos-rebuild` 立刻失败，而不是运行时才暴露
   # 「第二个实例起不来、第一个实例被顶掉」这类静默故障。
@@ -312,6 +352,10 @@ in
       ];
     });
   };
+
+  # 对端主机名 → ET 地址。与 tcp-forward / kubefwd / 各系统自己的 networking.hosts
+  # 并存：networking.hosts 是 attrsOf (listOf str)，同名 IP 的主机名列表自动合并。
+  networking.hosts = lib.mkIf (peerHosts != { }) peerHosts;
 
   # 让 easytier-cli 进入系统 PATH，便于直接调试和查询实例。
   # watchdog 也放进来：NetworkManager dispatcher 脚本里按绝对路径调用它
