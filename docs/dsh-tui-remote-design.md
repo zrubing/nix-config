@@ -29,7 +29,7 @@
 
 可调用的命名空间（17 个生成描述符，`typert.remote-client.js`）：
 
-1. `session`：create / list / page / search / prompt / cancel / rename / fork / selectModel / updateQueue / attachment / follow / control / projections / modelCatalog / initializeDefaultModel / openWorkspacePath / canOpenWorkspacePath / workspacePathApplications
+1. `session`：create / list / page / search / prompt / cancel / rename / fork / selectModel / updateQueue / attachment / follow / control / projections / openWorkspacePath / canOpenWorkspacePath / workspacePathApplications（模型目录与默认模型初始化自 0.2.3-alpha.4 起迁到 `models`：catalog / initializeDefaultModel）
 2. `skills.list`、`fileReferences.list`
 3. `commands.list` / `commands.execute`
 4. `goals`：create / edit / get / clear / complete / pause / resume
@@ -333,7 +333,7 @@ tmux send-keys -t rt 'hello' Enter; tmux capture-pane -p -t rt
 
 ### 未完成
 
-1. **M2 尾巴**：模型切换（`session/selectModel` + `session/modelCatalog`）、队列编辑（`updateQueue`）、附件（`file-upload`）。`capabilities.models` 已实现（`list` ← `session/modelCatalog`、`current` ← 快照 `modelSelection` 投影、`set` ← `session/selectModel`），编译通过；**尚未运行时验证**，尤其 `groups[].id` 是否为 provider 仍需确认。
+1. **M2 尾巴**：模型切换（`session/selectModel` + `models/catalog`）、队列编辑（`updateQueue`）、附件（`file-upload`）。`capabilities.models` 已实现（`list` ← `models/catalog`、`current` ← 快照 `modelSelection` 投影、`set` ← `session/selectModel`），编译通过；**尚未运行时验证**，尤其 `groups[].id` 是否为 provider 仍需确认。
 2. **M3**：提问可走 `user-questions.answer`；**审批仍未定位应答入口**（`control` 投影只有 `permissions.currentValue`，宿主是 `approval/request` waterfall）。这是进入 M3 前必须解决的第一个问题。
 3. **M1 收尾**：头部版本仍显示本地 rc.2（应读 host generation）；`catalog` 仍为 `undefined`；`DSH_TUI_REMOTE_DEBUG` 日志待转正式通道。
 4. **M4/M5**：面板迁移、仓库侧切换默认并清理 TUI bundle/profile。
@@ -343,12 +343,12 @@ tmux send-keys -t rt 'hello' Enter; tmux capture-pane -p -t rt
 ### 新增落点
 
 1. `src/dsh-adapter/remote/projections.ts` —— `session/control` 折叠：Host 级单流，一条 `baseline`（全量）+ 每 `(sessionId, key)` 的替换帧。模型选择、权限、标题、todo、问卷队列都在这里。
-2. `src/dsh-adapter/remote/catalog.ts` —— `session/modelCatalog` 读取器：进程级一次、按连接缓存，`reasoning(provider, model)` 供 `/effort` 同步取档位。
+2. `src/dsh-adapter/remote/catalog.ts` —— `models/catalog` 读取器：进程级一次、按连接缓存，`reasoning(provider, model)` 供 `/effort` 同步取档位。
 3. `RemoteConnection` 增加 `projections` / `catalog` 两个成员，连接层各持一份；`openRemoteSession(deps, sessionId)` 接收这两个共享件。
 
 ### 关键协议事实（本轮实测）
 
-1. **`session/modelCatalog` 是 0 参数、进程级**的（不是 per-session）。`groups[].id` **就是** provider 路由：实测 2 组，与 `routableProviders` 完全一致，`selectModel({provider: group.id, model})` 被接受。
+1. **`models/catalog` 是 0 参数、进程级**的（不是 per-session）。`groups[].id` **就是** provider 路由：实测 2 组，与 `routableProviders` 完全一致，`selectModel({provider: group.id, model})` 被接受。
 2. **`session/follow` 的 snapshot 不带 projections**（只有 header/cursor/records）。此前从 snapshot 读 `modelSelection` 恒为 undefined，是错的——现改由 `session/control` 提供。
 
    > 2026-10-22 修正：rc.2 的 snapshot **已经带** `projections`（实测字段齐全）；这条
@@ -803,17 +803,17 @@ dsh-tui-remote-verify --no-live             # 只查静态面（描述符 + 方�
 
 它断言三组事实：
 
-1. **描述符**：`dsh-api-session-controller`、`dsh-commands` 两个
-   `typert.remote-client.js` 存在于宿主安装里并能挂载。
-2. **方法名**：`remote.session` 的 13 个方法（list/control/follow/prompt/cancel/fork/
-   rename/modelCatalog/selectModel/attachment/create/page/projections）与
-   `remote.commands` 的 list/execute 全部是函数。
+1. **描述符**：`dsh-api-session-controller`、`dsh-api-settings-controller`、
+   `dsh-commands` 三个 `typert.remote-client.js` 存在于宿主安装里并能挂载。
+2. **方法名**：`remote.session` 的 12 个方法（list/control/follow/prompt/cancel/fork/
+   rename/selectModel/attachment/create/page/projections）、`remote.models` 的
+   catalog、`remote.commands` 的 list/execute 全部是函数。
 3. **事件契约**：在一次性 scratch 会话里跑一个回合，断言
    - 翻译后事件 `turn.start / user.message / assistant.message / turn.end` 都出现；
    - 原始线路上 `user.message.source.rpcId` 带回客户端 id（§29 的坑）；
    - 会话能力 `compact.run` 存在，`commands/list` 里含 `/compact`。
 
-实测 12/12 通过。失败即契约漂移：要么上游改了方法/字段名，要么宿主版本线不匹配——
+实测静态 11/11、全量 23/23 通过。失败即契约漂移：要么上游改了方法/字段名，要么宿主版本线不匹配——
 两种情况都会在 TUI 里表现为静默错功能（丢事件、命令消失），所以这一步不能省。
 
 ## 31. 流式显示：`session/follow` 要显式 opt-in（2026-10-18）

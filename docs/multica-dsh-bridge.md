@@ -57,7 +57,7 @@ dsh-multica-bridge（Node，零第三方依赖）
 | multica 帧 | 来源 |
 |---|---|
 | `probe` | 常量应答，不连 host |
-| `models` | host 的 `session/modelCatalog`（与 TUI 里看到的一致） |
+| `models` | host 的 `models/catalog`（与 TUI 里看到的一致） |
 | `ready` | 常量 + capabilities |
 | `session` | `session.create` 返回的 host sessionId；resume 时回显入参 |
 | `text` / `thinking` / `usage` | `session/follow` 的 `assistant/message` 事件 |

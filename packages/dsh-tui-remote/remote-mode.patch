@@ -445,7 +445,7 @@ index e7ad25a..a1b2449 100644
 +  // connection's Host waterfall, not from a local DSH composition.
 +  const remoteUrl = process.env.DSH_TUI_REMOTE_URL?.trim() || undefined
 +  const remoteMode = remoteUrl !== undefined
-
+ 
    // Modern hosts own a declarative registry; old hosts discover directories.
    // A modern bundle failure must not silently fall back to obsolete files.
 @@ -1328,7 +1333,7 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
@@ -455,7 +455,7 @@ index e7ad25a..a1b2449 100644
 -  const questionSeams = dshInEntry ? undefined : mountDshQuestionSeams(ctx)
 +  const questionSeams = dshInEntry || remoteMode ? undefined : mountDshQuestionSeams(ctx)
    let questionSeatNotice: string | undefined = questionSeams?.notice
-
+ 
    // Child-process stderr guard (issue #17): MCP servers spawned with an
 @@ -1499,7 +1504,9 @@ export async function apply(ctx: Context, runtimeConfig: RuntimeConfig<Config>,
    const configuredBackend = parseBackendChoice(config.backend)
@@ -530,10 +530,10 @@ index e7ad25a..a1b2449 100644
      // only explicit values so the target session's own record wins.
 diff --git a/src/dsh-adapter/remote/approval-check.ts b/src/dsh-adapter/remote/approval-check.ts
 new file mode 100644
-index 0000000..ce6b84e
+index 0000000..6279cc8
 --- /dev/null
 +++ b/src/dsh-adapter/remote/approval-check.ts
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,149 @@
 +/**
 + * Deterministic check of the remote approval half (no Host involved).
 + *
@@ -578,12 +578,11 @@ index 0000000..ce6b84e
 +  async fork() { return { ok: true, value: { sessionId: 's2' } } },
 +  async create() { return { ok: true, value: { sessionId: 's1' } } },
 +  async cancel() { return { ok: true, value: { accepted: true } } },
-+  async modelCatalog() { return { ok: true, value: catalog } },
 +  async selectModel() { return { ok: true, value: { selected: { provider: 'p', model: 'm' } } } },
 +  async prompt() { return { ok: true, value: { accepted: true } } },
 +}
 +
-+const remote = { session }
++const remote = { session, models: { catalog: async () => ({ ok: true, value: catalog }) } }
 +const projections = {
 +  ready: Promise.resolve(),
 +  values: () => undefined,
@@ -861,14 +860,14 @@ index 0000000..1bc5098
 +}
 diff --git a/src/dsh-adapter/remote/catalog.ts b/src/dsh-adapter/remote/catalog.ts
 new file mode 100644
-index 0000000..ff124d8
+index 0000000..6094d20
 --- /dev/null
 +++ b/src/dsh-adapter/remote/catalog.ts
 @@ -0,0 +1,90 @@
 +/**
 + * The host's model catalog, read once per connection.
 + *
-+ * `session/modelCatalog` is process-level: it describes every routable route
++ * `models/catalog` is process-level: it describes every routable route
 + * the Host can serve, not one Session's choice. Reading it once and reusing the
 + * answer keeps `/model` and `/effort` synchronous where the channel expects it
 + * (`levels()` has no async seam) while staying honest about a catalog that can
@@ -898,7 +897,7 @@ index 0000000..ff124d8
 +  readonly models: readonly CatalogModel[]
 +}
 +
-+/** `session/modelCatalog`'s value: every routable model plus provider failures. */
++/** `models/catalog`'s value: every routable model plus provider failures. */
 +export interface ModelCatalog {
 +  readonly default: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }
 +  readonly routableProviders: readonly string[]
@@ -906,9 +905,9 @@ index 0000000..ff124d8
 +  readonly failures: readonly { readonly id: string; readonly name: string; readonly message: string }[]
 +}
 +
-+/** The `session/modelCatalog` method this layer calls. */
++/** The `models/catalog` method this layer calls. */
 +export interface CatalogRemote {
-+  modelCatalog(): Promise<RemoteResult<ModelCatalog>>
++  catalog(): Promise<RemoteResult<ModelCatalog>>
 +}
 +
 +export interface RemoteCatalog {
@@ -927,15 +926,15 @@ index 0000000..ff124d8
 + * @returns the reader; `read()` rejects when the host refuses the call.
 + */
 +export function createRemoteCatalog(remote: unknown): RemoteCatalog {
-+  const session = (remote as unknown as { readonly session: CatalogRemote }).session
++  const models = (remote as unknown as { readonly models: CatalogRemote }).models
 +  let cached: ModelCatalog | undefined
 +  let inflight: Promise<ModelCatalog> | undefined
 +
 +  const read = async (): Promise<ModelCatalog> => {
 +    if (cached !== undefined) return cached
-+    inflight ??= session.modelCatalog().then((result) => {
++    inflight ??= models.catalog().then((result) => {
 +      if (!result.ok || result.value === undefined) {
-+        throw new Error(`remote: session/modelCatalog failed: ${result.error?.message ?? 'unknown error'}`)
++        throw new Error(`remote: models/catalog failed: ${result.error?.message ?? 'unknown error'}`)
 +      }
 +      cached = result.value
 +      return result.value
@@ -1062,10 +1061,10 @@ index 0000000..1f2cbd6
 +}
 diff --git a/src/dsh-adapter/remote/connection.ts b/src/dsh-adapter/remote/connection.ts
 new file mode 100644
-index 0000000..31e70a1
+index 0000000..d5f0a42
 --- /dev/null
 +++ b/src/dsh-adapter/remote/connection.ts
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,213 @@
 +/**
 + * Remote connection to a running dsh host.
 + *
@@ -1087,6 +1086,10 @@ index 0000000..31e70a1
 + *  they are consumed; one entry per `*\/lib/typert.remote-client.js`. */
 +const DESCRIPTORS = [
 +  'dsh-api-session-controller/lib/typert.remote-client.js',
++  // The settings controller's `models` namespace: the Host-wide model catalog
++  // and default-model initialization. 0.2.3-alpha.4 moved both off `session`
++  // (upgrade guide: `docs/upgrade-guide/v0.2.3-alpha.3/models-remote`).
++  'dsh-api-settings-controller/lib/typert.remote-client.js',
 +  // The Host's command registry: `/compact`, `/plan` and any other host command
 +  // resolve through it (the browser mounts the same namespace).
 +  'dsh-commands/lib/typert.remote-client.js',
@@ -1135,7 +1138,7 @@ index 0000000..31e70a1
 +  readonly hostPackageDir: string
 +  /** The connection's live-control projection fold (`session/control`). */
 +  readonly projections: RemoteProjections
-+  /** The connection's model catalog reader (`session/modelCatalog`). */
++  /** The connection's model catalog reader (`models/catalog`). */
 +  readonly catalog: RemoteCatalog
 +  /** The connection's approval router (`approval/request` waterfall). */
 +  readonly approvals: RemoteApprovals
@@ -1649,10 +1652,10 @@ index 0000000..e6c7b7e
 +}
 diff --git a/src/dsh-adapter/remote/session.ts b/src/dsh-adapter/remote/session.ts
 new file mode 100644
-index 0000000..9cf016e
+index 0000000..a27ef05
 --- /dev/null
 +++ b/src/dsh-adapter/remote/session.ts
-@@ -0,0 +1,692 @@
+@@ -0,0 +1,690 @@
 +/**
 + * Remote DSH session: the host's durable log and live frames presented as an
 + * `AgentSession`, so the channel and the UI render a session owned by another
@@ -1673,7 +1676,7 @@ index 0000000..9cf016e
 +import { createDshTranslator } from '../backend/translate.js'
 +import type { RemoteResult, RemoteStream } from './connection.js'
 +import type { RemoteApprovals, ApprovalOutcome, RemoteQuestionAnswer } from './approvals.js'
-+import type { RemoteCatalog, ModelCatalog } from './catalog.js'
++import type { RemoteCatalog } from './catalog.js'
 +import type { ModelSelectionProjection, RemoteProjections } from './projections.js'
 +
 +/** The `session/*` methods this adapter calls. */
@@ -1704,8 +1707,6 @@ index 0000000..9cf016e
 +  }>>
 +  /** Rename one Session (used to name a fork). */
 +  rename(request: { readonly sessionId: string; readonly title: string }): Promise<RemoteResult<unknown>>
-+  /** Host-wide: one catalog for every Session selector, no parameters. */
-+  modelCatalog(): Promise<RemoteResult<ModelCatalog>>
 +  selectModel(request: {
 +    readonly sessionId: string
 +    readonly provider: string
@@ -2594,10 +2595,10 @@ index 0000000..2b63602
 +}
 diff --git a/src/dsh-adapter/remote/verify.ts b/src/dsh-adapter/remote/verify.ts
 new file mode 100644
-index 0000000..af5ef78
+index 0000000..5b7729b
 --- /dev/null
 +++ b/src/dsh-adapter/remote/verify.ts
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,174 @@
 +/**
 + * Contract check for the remote client: every place where this fork reads a
 + * host surface goes through here, so an upstream upgrade that moves a method or
@@ -2622,13 +2623,15 @@ index 0000000..af5ef78
 +  'follow',
 +  'fork',
 +  'list',
-+  'modelCatalog',
 +  'page',
 +  'projections',
 +  'prompt',
 +  'rename',
 +  'selectModel',
 +] as const
++
++/** Methods `remote/catalog.ts` calls on the settings controller's namespace. */
++const MODELS_METHODS = ['catalog'] as const
 +
 +/** Methods `remote/commands.ts` and the compact capability call. */
 +const COMMANDS_METHODS = ['execute', 'list'] as const
@@ -2678,6 +2681,7 @@ index 0000000..af5ef78
 +
 +const remote = connection.remote as RemoteApi & {
 +  session?: Record<string, unknown>
++  models?: Record<string, unknown>
 +  commands?: Record<string, unknown>
 +}
 +
@@ -2686,6 +2690,13 @@ index 0000000..af5ef78
 +check(true, 'namespace: session')
 +const missingSession = SESSION_METHODS.filter((method) => typeof session[method] !== 'function')
 +check(missingSession.length === 0, `session methods (${SESSION_METHODS.length}): ${missingSession.length === 0 ? 'all present' : `missing ${missingSession.join(', ')}`}`)
++
++const models = remote.models
++if (models === undefined) fail('the host mounted no `models` namespace')
++else {
++  const missingModels = MODELS_METHODS.filter((method) => typeof models[method] !== 'function')
++  check(missingModels.length === 0, `models methods: ${missingModels.length === 0 ? MODELS_METHODS.join(', ') : `missing ${missingModels.join(', ')}`}`)
++}
 +
 +const commands = remote.commands
 +check(commands !== undefined, 'namespace: commands (dsh-commands descriptor mounted)')

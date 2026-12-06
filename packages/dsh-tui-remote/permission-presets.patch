@@ -12,7 +12,7 @@ index 31e70a1..6aeada2 100644
  /** Generated client descriptors mounted on connect. Surfaces land here as
 @@ -69,6 +70,8 @@ export interface RemoteConnection {
    readonly projections: RemoteProjections
-   /** The connection's model catalog reader (`session/modelCatalog`). */
+   /** The connection's model catalog reader (`models/catalog`). */
    readonly catalog: RemoteCatalog
 +  /** The Host's selectable permission presets (`permissionPresets/catalog`). */
 +  readonly permissionCatalog: RemotePermissionCatalog | undefined
@@ -191,7 +191,7 @@ index 9cf016e..73af263 100644
 @@ -19,6 +19,7 @@ import { createDshTranslator } from '../backend/translate.js'
  import type { RemoteResult, RemoteStream } from './connection.js'
  import type { RemoteApprovals, ApprovalOutcome, RemoteQuestionAnswer } from './approvals.js'
- import type { RemoteCatalog, ModelCatalog } from './catalog.js'
+ import type { RemoteCatalog } from './catalog.js'
 +import { createRemotePermissionModes, type RemotePermissionCatalog } from './permissions.js'
  import type { ModelSelectionProjection, RemoteProjections } from './projections.js'
  
