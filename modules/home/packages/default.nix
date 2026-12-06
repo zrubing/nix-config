@@ -178,7 +178,6 @@ in {
         ]
         ++ lib.optionals cfg.tools.office.enable [
           libreoffice
-          pkgs.unstable.wpsoffice
         ]);
 
     programs = {
