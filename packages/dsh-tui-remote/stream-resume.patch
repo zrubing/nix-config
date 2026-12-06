@@ -25,11 +25,11 @@ diff --git a/src/dsh-adapter/remote/approval-check.ts b/src/dsh-adapter/remote/a
 index ce6b84e..2886e2a 100644
 --- a/src/dsh-adapter/remote/approval-check.ts
 +++ b/src/dsh-adapter/remote/approval-check.ts
-@@ -47,7 +47,48 @@ const session: SessionRemote = {
+@@ -47,7 +47,49 @@ const session: SessionRemote = {
    async prompt() { return { ok: true, value: { accepted: true } } },
  }
  
--const remote = { session }
+-const remote = { session, models: { catalog: async () => ({ ok: true, value: catalog }) } }
 +const remote = {
 +  $mount: async () => async () => {},
 +  // One generation of the follow stream: this check drives approvals, not the
@@ -40,6 +40,7 @@ index ce6b84e..2886e2a 100644
 +      for await (const value of request.open(signal)) yield { generation: 1, value, signal, accept() {} }
 +    })()
 +  },
++  models: { catalog: async () => ({ ok: true, value: catalog }) },
 +  session,
 +}
 +const gateway = {
@@ -463,7 +464,7 @@ index f1741d4..d021095 100644
 @@ -20,6 +20,7 @@ import { createDshTranslator } from '../backend/translate.js'
  import type { RemoteResult, RemoteStream } from './connection.js'
  import type { RemoteApprovals, ApprovalOutcome, RemoteQuestionAnswer } from './approvals.js'
- import type { RemoteCatalog, ModelCatalog } from './catalog.js'
+ import type { RemoteCatalog } from './catalog.js'
 +import { openLiveStream, type LiveStreamHost } from './live.js'
  import { createRemotePermissionModes, type RemotePermissionCatalog } from './permissions.js'
  import type { ModelSelectionProjection, RemoteProjections } from './projections.js'
