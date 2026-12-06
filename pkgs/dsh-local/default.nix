@@ -173,10 +173,16 @@ import { withFileLock, writeFileAtomic } from "@deepseek-ai/dsh-atomic-write";
 // 见 pkgs/dsh-local/default.nix 的 installation 本地补丁。
 const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
 
+        # 0.2.3-alpha.4 起 `exclusive()` 不再直接把 `run` 交给 hmr：它先建
+        # `locked`（先拿文件锁、再跑 `run`），再把 `locked` 交给 `hmr.runExclusive`。
+        # 所以 scope 要包在**交给 withFileLock 的那个回调**上 —— 那是每次写配置的
+        # 唯一入口（editRow/insert/remove 全部走 exclusive）。
+        # 锚这一行而不是锚 `locked()` / `hmr.runExclusive(locked)` 的三元表达式：
+        # 后者是排布细节（0.2.3-alpha.4 刚改过一次），前者是「锁内执行 run」的语义。
         substituteInPlace "$ce" \
           --replace-fail \
-          'await (hmr === void 0 ? run() : hmr.runExclusive(run));' \
-          'await (hmr === void 0 ? DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(run) : hmr.runExclusive(() => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(run)));'
+          'await withFileLock(join(this.ownerContext.profileContext.dir, "package.json"), run);' \
+          'await withFileLock(join(this.ownerContext.profileContext.dir, "package.json"), () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(run));'
 
         # 语法自检：注入的 import / const 一旦位置不对，这里立刻失败，
         # 而不是等运行期在启动路径上抛 SyntaxError。
@@ -319,7 +325,7 @@ const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
     ];
     src = upstreamPkgs.fetchurl {
       url = "https://registry.npmjs.org/@deepseek-ai/dsh-acp/-/dsh-acp-${dshVersion}.tgz";
-      hash = "sha256-5vrioZjdPF2zFKJq74QZDM9PyxqhR64wX5JbP7o1nvM=";
+      hash = "sha256-8VKayWWDCPxL0fbXtT4uoAMYyMQfqutejFMGsfIS3l0=";
     };
   } ''
     mkdir -p $out
@@ -357,7 +363,7 @@ const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
   acpAppSrc = npmSrc {
     name = "@deepseek-ai/dsh-acp-app";
     version = dshVersion;
-    hash = "sha256-UicpSl+zuAjqhtU9N514HR0hBMfqoEL1iUZnaWIXAvM=";
+    hash = "sha256-2yFLbChN7P7NLuEFqgQ6oqOhtEfuvxE6oiB2qPmQIEE=";
   };
 
   # 给一个 bundle 的 node_modules 补上它自己 import 的**非 peer** 依赖。
