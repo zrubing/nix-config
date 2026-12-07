@@ -175,7 +175,18 @@ let
             [ "url: ${dshValue cfg.url}" ]
             ++ lib.optional (cfg ? headers) "headers:"
             ++ lib.mapAttrsToList (k: v: "  ${k}: ${dshValue v}") (cfg.headers or { })
-        );
+        )
+        # 模型侧工具面开关（dsh-mcp-client 的行配置）。默认 `eager`：server 的每个
+        # 工具都以完整 schema 常驻每一次请求。`on-demand` 改成「系统提示词里只列
+        # 工具名 + 一行摘要（≤ catalogDescriptionMaxLength，默认 160），schema 等
+        # 模型调用 `mcp__<server>__load_tools` 时才注册给该 agent」。
+        #
+        # 为什么值得：MCP 的 schema 是**每次请求都重复**的固定前缀。实测本机 90 个
+        # MCP 工具共 86 KB，而整份系统提示词只有 9.6 KB —— 想瘦身前缀只能从这里动，
+        # 抠提示词文本是错的量级。
+        ++ lib.optional (cfg ? toolLoading) "toolLoading: ${yamlScalar cfg.toolLoading}"
+        ++ lib.optional (cfg ? catalogDescriptionMaxLength)
+          "catalogDescriptionMaxLength: ${yamlScalar cfg.catalogDescriptionMaxLength}";
     in
     lib.concatStringsSep "\n" (
       [
@@ -248,6 +259,7 @@ rec {
       };
       dsh = {
         transport = "streamable-http";
+        toolLoading = "on-demand";
         url = "https://api.githubcopilot.com/mcp/";
         headers.Authorization = {
           env = "GITHUB_MCP_TOKEN";
@@ -278,6 +290,14 @@ rec {
       };
       dsh = {
         transport = "streamable-http";
+        # 按需加载：工具名与一行摘要常驻提示词，schema 等模型调
+        # `mcp__<server>__load_tools` 时才注册进该 agent。
+        #
+        # 所有 MCP server 都走 on-demand：github 一家 46 个工具就有 50 KB schema，
+        # 比整份系统提示词（9.6 KB）还大，而目录摘要足够选工具；一次加载可以带多个
+        # 工具，代价是每个会话至多多一次调用。留 eager 的理由只剩「工具名不足以说明
+        # 用途、必须看完整参数才能选」——目前没有这样的 server。
+        toolLoading = "on-demand";
         url = "https://mcp.context7.com/mcp";
         headers.CONTEXT7_API_KEY = {
           env = "CONTEXT7_API_KEY";
@@ -329,6 +349,7 @@ rec {
       };
       dsh = {
         transport = "stdio";
+        toolLoading = "on-demand";
         command = "npx";
         args = [
           "-y"
@@ -446,6 +467,7 @@ rec {
       # 刷新，但这里的 token 本就不需要刷新 —— 过期由“重新生成”解决。
       dsh = {
         transport = "streamable-http";
+        toolLoading = "on-demand";
         # 端点走 clan var：换环境只改 work-mcp-url，不动代码。
         # env 缺失时条目自动禁用（envRefsOf 覆盖 url），不会拖垮 profile 启动。
         url = {
@@ -502,6 +524,7 @@ rec {
       description = "ApiPost 开放平台 MCP（dsh/codex，远程 HTTP，api-token 头）";
       dsh = {
         transport = "streamable-http";
+        toolLoading = "on-demand";
         url = "https://open.apipost.net/mcp";
         headers."api-token" = {
           env = "APIPOST_MCP_TOKEN";
