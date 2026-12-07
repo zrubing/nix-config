@@ -81,15 +81,13 @@ writeShellApplication {
       tun.auto-redirect-output-mark   同上，skb mark 只对 Linux 本机有意义
       tun.dns-hijack      同上，由客户端接管
 
-    默认关掉的 IPv6（--raw 保留）:
-      ipv6                节点域名同时有 A/AAAA，手机有原生 v6 时 mihomo 会
-                          优先走 AAAA；该 v6 到节点服务器常是黑洞（2026-10-31
-                          实测 ping6 节点 100% 丢包、TCP 连接 6s 超时），每条
-                          连接都要等一次 v6 超时才回落 v4，表现就是“连不上/
-                          很慢”。桌面没有 v6 出口所以从没触发过。
-      dns.ipv6            同上：不再返回 AAAA，应用不会先试 v6
-      dns.fake-ip-range6  没有 v6 出口就不要再分配 fake v6 地址
-      （TUN 侧同样没有 v6 地址：FlClash 的 VpnService 只配了 198.18.0.1/30）
+    移动端的 IPv6 策略（--raw 保留）:
+      ipv6                保持 true：部分目标只提供 IPv6 地址，关闭后
+                          无法建立连接。
+      dns.ipv6            关掉：域名只解析 A，避免部分网络下优先走 IPv6
+                          带来额外等待。
+      dns.fake-ip-range6  没有 IPv6 出口时不分配 IPv6 映射地址。
+      （移动端 TUN 侧没有 IPv6 地址；该开关只影响出站拨号，不会给 TUN 加 v6。）
     EOF
     }
 
@@ -177,31 +175,24 @@ writeShellApplication {
     # 移动端适配：剔掉只对 Linux 主机成立的字段。留在里面不会“稍微不对”——
     # 客户端要么起不来（绑不了 53）、要么多出不该有的监听面（0.0.0.0:10086）。
     #
-    # IPv6 是另一类：不是“不成立”，而是“手机上会走一条桌面根本不存在的路”。
-    # 节点域名同时有 A/AAAA，mihomo 在 ipv6:true 下优先 AAAA；手机有原生 v6，
-    # 于是每条出站连接先去连节点的 v6。2026-10-31 在 shennong 上实测：
-    #   ping6 <节点域名> 100% 丢包；curl -6 连节点 443 6s 超时；
-    #   而同一条链路 v4 握手 0.44s，ping6 阿里 DNS 39ms（国内 v6 正常）。
-    # 结果就是每个新连接先等一次 v6 超时再回落 v4，表现为“连不上/很慢”。
-    # 桌面（zen14）没有可用 v6 出口，mihomo 出站清一色 v4，所以从没暴露。
+    # IPv6 是另一类：不是“不成立”，而是移动端可能走一条与桌面不同的路径。
+    # 因此下面只关闭 DNS 的 AAAA（域名继续解析 A），全局 ipv6 保留给
+    # 只提供 IPv6 地址的目标。
     #
     # 用 `yq -P` 输出：不加 -P 时 yq 会把整份文档压成 flow style（rules 挤成
     # 一行超长数组），虽然仍是合法 YAML，但可读性差、部分解析器也不友好。
     # 同时改写到新文件，不用 -i：原地改写更容易丢掉原本的 block 排版。
     if [ "$raw" -eq 0 ]; then
-      # 手机不跑 xray-client / tuic-client，那几条 `socks5 → 127.0.0.1:xxxx`
-      # 的节点在手机上根本没有监听，留着只会让每次测速都白等一轮超时。
-      # 原生节点（xhttp / reality）已经在节点清单里，不会被这条规则误删。
+      # 指向本机回环地址的条目在移动端没有对应监听，留着只会让测速白等超时。
       #
       # 整条管线走 YAML → JSON → jq → YAML：剔除要同时改 proxies 和
       # proxy-groups[].proxies（名字是字符串，得先收集被删的名字集合），
       # yq 的表达式写不了这种关联，jq 写起来是直白的。
-      # TUN 参数按 Android 的实际能力收窄：
-      #   stack=system   FlClash 的 VpnService 上 system 栈对 UDP 处理不稳；
-      #                  手机侧唯一能用的 hy2 节点走的就是 UDP，换成 gvisor。
-      #   mtu=9000       桌面 mihomo 的默认值，Android 上远超链路 MTU（1500），
-      #                  用户态栈要额外分片，长 RTT 链路上直接表现为 TLS 卡死。
-      #   strict-route   只对 Linux 本机有意义，Android 上由 VpnService 决定路由。
+      # TUN 参数按移动端的实际能力收窄：
+      #   stack=system   移动端对 UDP 处理不稳，换成 gvisor。
+      #   mtu=9000       桌面默认值对移动端过大，用户态栈要额外分片，
+      #                  长 RTT 链路上会表现为 TLS 卡死。
+      #   strict-route   只对 Linux 本机有意义，移动端由系统决定路由。
       yq -o=json '
         del(.dns.listen) |
         del(.listeners) |
@@ -211,33 +202,26 @@ writeShellApplication {
         del(.tun.strict-route) |
         .tun.stack = "gvisor" |
         .tun.mtu = 1500 |
-        .ipv6 = false |
+        .ipv6 = true |
         .dns.ipv6 = false |
         del(.dns."fake-ip-range6")
       ' "$workdir/final.yaml" > "$workdir/mobile.json"
 
-      # 只有一类节点在手机上一定不可用：is_local —— 指向 127.0.0.1 的本机 socks
-      # 上游（xray/tuic 客户端不跑在手机上）。
+      # 指向 127.0.0.1 的条目在手机上不可用（本机没有对应监听），直接剔除。
       #
-      # v6 字面量节点（港-hy2-v6 / 港-vless-v6 等）刻意保留：手机有原生 v6 时它们
-      # 是唯一不依赖美国线的境外出口。ipv6 仍是 false（域名节点继续只解析 A，
-      # 避免 2026-10-31 记录过的「先等一次 AAAA 超时再回落 v4」），所以这类节点
-      # 能不能用取决于 mihomo 是否允许直拨 v6 字面量 —— 实测不可用时把下面
-      # `.ipv6 = false` 改成 true 即可，代价是域名节点回到 AAAA 优先。
+      # ipv6 保持 true：部分目标只提供 IPv6 地址，关闭后无法拨号。
+      # dns.ipv6 保持 false：域名只解析 A，避免部分网络下优先走 IPv6
+      # 带来额外等待。
       jq '
         def is_local: ((.server // "") | test("^(127\\.|::1$|localhost$)"));
         (.proxies // []) as $all
         | ($all | map(select(is_local)) | map(.name)) as $dropped
         | .proxies = ($all | map(select(is_local | not)))
         | (."proxy-groups" // []) as $groups
-        # 美国组兜底：手机内核连不上这批美国节点（健康检查 alive:false /
-        # delay:65535，而同节点经桌面 mihomo 只要 0.9–1.2s，手机原生
-        # ping 该 IP 198ms 不丢包 —— 即网络可达、本机内核不可达）。
-        # 组里没有任何可用成员时，url-test 会把请求钉在死的那个节点上，
-        # 结果是 Google/ChatGPT 这类按地区分流的站点全部超时。
-        # 用 fallback：按顺序取第一个健康成员；成员一律由组里已有的 filter 正则
-        # 从剩余 proxies 算出（不写死节点名 —— 节点退役后写死的名字会变成悬空成员）。
-        # 跨区兜底只取「香港」：它是唯一在手机上可能可用的非美国出口。
+        # 组里没有可用成员时，url-test 会把请求固定在一个不可用的成员上，
+        # 导致按地区分流的站点全部超时。用 fallback：按顺序取第一个健康成员；
+        # 成员由组里已有的 filter 正则从剩余 proxies 算出，不写死名字，
+        # 避免配置变更后出现悬空成员。
         | ($groups | map(select(.name == "美国")) | .[0]) as $us
         | ($groups | map(select(.name == "香港")) | .[0]) as $hk
         | (if $us == null then []
