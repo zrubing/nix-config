@@ -51,6 +51,9 @@ const SECTION_ORDER = {
   'harness:identity': 'HARNESS_IDENTITY',
   'harness:source': 'HARNESS_SOURCE',
   'app:web-surface': 'WEB_SURFACE',
+  // host 平面的交付物排版约定（1.3 KB）：只在有 `present` 工具的 preset 里成立。
+  // my-standard 关掉了 present，这段"用 present 发布交付物"的指引就成了错误指引。
+  'ui:deliverable-file-references': 'DELIVERABLE_FILE_REFERENCES',
 }
 
 /** 已知 context 名 → `getContextOrder` 的常量名。 */

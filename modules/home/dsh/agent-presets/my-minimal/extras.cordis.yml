@@ -2,11 +2,17 @@
 # on top of the shipped `minimal` preset's plugin rows. The declared
 # `config.plugins` list is:
 #
-#   shipped `minimal.patch.yml` plugins (persona / persistent-shell)  ← read
-#   from the deepseek-harness-src flake input at BUILD time (presetDeclarations
-#   in modules/home/dsh/default.nix), so upstream updates flow through on rebuild
-#   + this file's rows (web_search + web_fetch, skill catalog + loader,
-#   start_process jobs, pi-blackhole, deterministic compaction)
+#   shipped `minimal.patch.yml` plugins (persona / tool-fs（四个工具全关，只留
+#   readImage）/ persistent-shell)  ← read from the deepseek-harness-src flake input
+#   at BUILD time (presetDeclarations in modules/home/dsh/default.nix), so upstream
+#   updates flow through on rebuild
+#   + this file's rows (web_search + web_fetch, agent instructions, skill catalog +
+#   loader, jobs + start_process, ast_grep, pi-blackhole, deterministic compaction)
+#
+# `minimal` 后来也自带了一个 `compaction` 组（compaction-basic + command-compact）。
+# 两份同 id 会让 loader 报 `duplicate loader entry id`，所以 presets.nix 在构建期把
+# shipped 那份整组整个删掉，本文件末尾那个组才是唯一的压缩真源（blackhole 后端 +
+# toolResultPruner + 0.4 阈值）。
 #
 # Tool surface = upstream `minimal` 的单工具语义：只有按平台选择的持久 shell
 # （bash / pwsh）。上游 dsh-v0.1.5-alpha.2 从 shipped minimal 删掉了 filesystem
