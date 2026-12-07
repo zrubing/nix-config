@@ -933,7 +933,23 @@
                  break;
              }
          }
-@@ -1122,12 +1052,12 @@
+@@ -1079,6 +1009,15 @@
+         !win.mapped || win.attrs.role.is_popup()
+     }
+ 
++    /// 窗口当前的几何（根坐标 + 尺寸）。客户端的 ConfigureRequest 被拒绝时用它回话。
++    pub fn window_dims(&self, window: x::Window) -> Option<WindowDims> {
++        self.windows
++            .get(&window)
++            .copied()
++            .and_then(|id| self.world.entity(id).ok())
++            .map(|data| data.get::<&WindowData>().unwrap().attrs.dims)
++    }
++
+     pub fn reconfigure_window(&mut self, event: x::ConfigureNotifyEvent) {
+         let Some((mut win, data)) = self
+             .windows
+@@ -1122,12 +1061,12 @@
          match role {
              SurfaceRole::Popup(Some(popup)) => {
                  popup.positioner.set_offset(
@@ -950,7 +966,7 @@
                  );
                  popup.popup.reposition(&popup.positioner, 0);
              }
-@@ -1136,7 +1066,7 @@
+@@ -1136,7 +1075,7 @@
                  win.attrs.dims.height = dims.height;
                  drop(query);
                  drop(win);
@@ -959,7 +975,7 @@
              }
              other => warn!("Non popup ({other:?}) being reconfigured, behavior may be off."),
          }
-@@ -1377,25 +1307,6 @@
+@@ -1377,25 +1316,6 @@
          });
      }
  
@@ -985,7 +1001,7 @@
      /// Creates the appropriate xdg role (toplevel or popup) for the given window.
      /// Returns `true` if the created window is a toplevel.
      fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
-@@ -1464,29 +1375,24 @@
+@@ -1464,29 +1384,24 @@
          splash: bool,
      ) -> ToplevelData {
          let window = self.world.get::<&WindowData>(entity).unwrap();
@@ -1027,7 +1043,7 @@
  
          let group = window.attrs.group.and_then(|win| {
              let id = self.windows.get(&win).copied()?;
-@@ -1581,7 +1487,7 @@
+@@ -1581,7 +1496,7 @@
              b.run_on(&mut self.world);
          }
  
@@ -1036,7 +1052,7 @@
              xdg: XdgSurfaceData {
                  surface: xdg,
                  configured: false,
-@@ -1593,10 +1499,37 @@
+@@ -1593,10 +1508,37 @@
                  wl: wl_decoration,
                  satellite: sat_decoration,
              },
@@ -1074,7 +1090,7 @@
          let mut query = self
              .world
              .query_one::<(&WindowData, &mut SurfaceScaleFactor)>(entity)
-@@ -1605,36 +1538,34 @@
+@@ -1605,36 +1547,34 @@
          let (window, scale) = query.get().unwrap();
          let mut parent_query = self
              .world
@@ -1121,3 +1137,78 @@
          );
          positioner
              .set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -477,16 +477,33 @@
+                 xcb::Event::X(x::Event::ConfigureRequest(e)) => {
+                     debug!("{:?} request: {:?}", e.window(), e.value_mask());
+ 
++                    // 位置和尺寸的权威都是合成器：映射后的 toplevel 只能“请求”。
++                    // 以前这里把 WIDTH/HEIGHT 直接转发下去，客户端就能把平铺窗口
++                    // 改成比合成器给的 tile 还大（niri 要几百毫秒到几秒才纠正回来，
++                    // 期间窗口悬在屏幕外）。现在不执行，改用当前几何回一个
++                    // ConfigureNotify —— WM 拒绝 move/resize 的标准做法，客户端会
++                    // 据此修正自己的状态，不会反复重试。
++                    if !server_state.can_change_position(e.window()) {
++                        if let Some(dims) = server_state.window_dims(e.window()) {
++                            debug!(
++                                "{:?} asked for {:?}, keeping the compositor's {:?}",
++                                e.window(),
++                                (e.x(), e.y(), e.width(), e.height()),
++                                dims
++                            );
++                            self.notify_current_geometry(e.window(), dims);
++                        }
++                        continue;
++                    }
++
+                     let mut list = Vec::new();
+                     let mask = e.value_mask();
+ 
+-                    if server_state.can_change_position(e.window()) {
+-                        if mask.contains(x::ConfigWindowMask::X) {
+-                            list.push(x::ConfigWindow::X(e.x().into()));
+-                        }
+-                        if mask.contains(x::ConfigWindowMask::Y) {
+-                            list.push(x::ConfigWindow::Y(e.y().into()));
+-                        }
++                    if mask.contains(x::ConfigWindowMask::X) {
++                        list.push(x::ConfigWindow::X(e.x().into()));
++                    }
++                    if mask.contains(x::ConfigWindowMask::Y) {
++                        list.push(x::ConfigWindow::Y(e.y().into()));
+                     }
+                     if mask.contains(x::ConfigWindowMask::WIDTH) {
+                         list.push(x::ConfigWindow::Width(e.width().into()));
+@@ -886,6 +903,31 @@
+             }
+         }
+     }
++
++    /// 把窗口当前的几何回给客户端。
++    ///
++    /// 映射后 toplevel 的 ConfigureRequest 不会被采纳（几何由合成器决定），但客户端
++    /// 并不知道这一点：它按自己的请求更新了内部状态，正等着 ConfigureNotify。所以
++    /// 这里用 SendEvent 补一个合成事件，客户端据此回到真实几何，不会反复重试。
++    fn notify_current_geometry(&mut self, window: x::Window, dims: WindowDims) {
++        let event = &x::ConfigureNotifyEvent::new(
++            window,
++            window,
++            x::Window::none(),
++            dims.x,
++            dims.y,
++            dims.width,
++            dims.height,
++            0,
++            false,
++        );
++        unwrap_or_skip_bad_window_ret!(self.connection.send_and_check_request(&x::SendEvent {
++            destination: x::SendEventDest::Window(window),
++            propagate: false,
++            event_mask: x::EventMask::STRUCTURE_NOTIFY,
++            event,
++        }));
++    }
+ }
+ 
+ xcb::atoms_struct! {
