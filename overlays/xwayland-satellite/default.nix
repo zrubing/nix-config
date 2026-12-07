@@ -1,5 +1,12 @@
 # xwayland-satellite 0.8.3（取自 nixpkgs-unstable）+ 混合 DPI 的 max-scale 补丁。
 #
+# 补丁的核心约定：每个输出的 scale 由合成器自己的 per-output 数据推出来
+# （wl_output.mode 的物理像素 / xdg_output.logical_size），X11 全局 scale 取
+# 其中最大值，所有 X11 几何只由 sync_x11_geometry 一处重算。
+# 不要再“从窗口的 wp_fractional_scale preferred_scale 学输出 scale”：那条路
+# 有时序竞争（preferred_scale 可能早于 wl_surface.enter，且 surface 会跨输出
+# 移动），猜错一次整屏缩放任错方向，而且没有任何东西能把它改回来。
+#
 # 为什么不再用 niri-flake 的 `xwayland-satellite-unstable`：
 # niri-flake 上游自 2026-08-04 起停更（sodiboo 本人最后一次提交是 2026-01-04，
 # 之后全是机器人 lock 更新），它自带的 xwayland-satellite input 冻在 0.8.2
