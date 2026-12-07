@@ -90,6 +90,16 @@ in
         所有需要跟 X11 像素空间对齐的地方都从这里取，不要各写一份字面量。
       '';
     };
+
+    # ── 锁屏命令：全仓库唯一来源 ──
+    # idle 守护（hypridle）和 shell 都从这里取，不再各自写死一套。
+    # 默认是独立锁屏器；shell 自带锁屏时由那个模块覆盖成自己的 IPC 命令
+    # （见 modules/home/noctalia），避免两个锁面抢 ext-session-lock。
+    lockCommand = mkOption {
+      type = types.str;
+      default = "${pkgs.swaylock-effects}/bin/swaylock -f";
+      description = "锁屏命令。shell 自带锁屏时由其模块覆盖。";
+    };
   };
 
   config = mkIf cfg.enable {
@@ -108,7 +118,6 @@ in
         type = "niri";
       };
 
-      swayidle.enable = false;
       hypridle.enable = true;
 
       # niri-flake.enable 目前是空壳（见 modules/home/niri-flake），保留仅为兼容，

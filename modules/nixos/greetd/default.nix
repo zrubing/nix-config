@@ -27,7 +27,8 @@ in {
       };
     };
 
-    # Allow swaylock to unlock the screen
+    # PAM 给 swaylock 用：wayle 那台没有 shell 自带锁屏；noctalia 走的是
+    # /etc/pam.d/login（NixOS 默认生成），不需要额外服务。
     security.pam.services.swaylock = { };
   };
 }

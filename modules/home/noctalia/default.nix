@@ -14,6 +14,20 @@ let
   # 版本跟 flake 输入的 noctalia-shell（nightly，cachix 有二进制）。
   # 不用 nixpkgs 的 pkgs.noctalia：那是另一个版本线，和下面的配置键对不上。
   noctaliaPkg = inputs.noctalia.packages.${pkgs.stdenv.hostPlatform.system}.default;
+
+  # 锁屏时钟：v5 把 v4 锁屏上的日期/时间挪进了 lockscreen widget，
+  # 每个 widget 的 cx/cy 是**该输出上的逻辑像素**（docs/user/desktop/widgets），
+  # 所以按 internal.desktop.outputs 推导，不写死每块屏的坐标。
+  lockClockWidgets = lib.mapAttrs' (
+    name: output:
+    lib.nameValuePair "clock_${name}" {
+      type = "clock";
+      output = name;
+      cx = output.mode.width / output.scale / 2.0;
+      cy = output.mode.height / output.scale * 0.15;
+      settings.format = "{:%H:%M}";
+    }
+  ) config.${namespace}.desktop.outputs;
 in
 {
   options.${namespace}.noctalia = with types; {
@@ -21,6 +35,11 @@ in
   };
 
   config = mkIf cfg.enable {
+    # 锁屏命令的唯一来源在 modules/home/niri（internal.desktop.lockCommand），
+    # idle 守护从那里取。这里把它换成 shell 自己的 IPC：hypridle 不会再拿
+    # swaylock 去抢同一个 ext-session-lock 锁面。
+    ${namespace}.desktop.lockCommand = "${lib.getExe noctaliaPkg} msg session lock";
+
     # niri 配置（输出 / 工作区 / 窗口规则 / keybind）的唯一来源在
     # modules/home/niri；这个模块只负责 shell 进程和它自己的 bar 配置。
     #
@@ -71,10 +90,27 @@ in
           builtin = "Noctalia";
         };
 
-        # 壁纸归 modules/home/swaybg（systemd 用户服务），锁屏归
-        # swaylock / hypridle；noctalia 两者都不接管，否则同一件事两个实现。
+        # 壁纸归 modules/home/swaybg（systemd 用户服务），noctalia 不接管。
         wallpaper.enabled = false;
-        lockscreen.enabled = false;
+
+        # 锁屏归 noctalia 自己（v5 的 ext-session-lock 实现）：
+        #   - 认证走 PAM 的 login 服务，NixOS 默认就有，不需要额外 pam.service；
+        #   - 它自己监听 logind 的 Session.Lock，所以 loginctl lock-session
+        #     （Mod+Alt+L）不用改就能锁；
+        #   - blurred_desktop 用 wlr-screencopy 截当前桌面当背景，等价于
+        #     swaylock-effects 的 screenshots；niri 26.04 实现了该协议。
+        lockscreen = {
+          enabled = true;
+          grace_period_seconds = 2;
+          blurred_desktop = true;
+          # 空列表 = 不做入场动画，和原来一样瞬间锁上。
+          transition = [ ];
+        };
+
+        lockscreen_widgets = {
+          enabled = true;
+          widget = lockClockWidgets;
+        };
 
         bar.main = {
           position = "top";

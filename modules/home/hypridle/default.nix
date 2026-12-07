@@ -10,7 +10,9 @@ with lib.${namespace};
 let
   cfg = config.${namespace}.hypridle;
 
-  lockCmd = "swaylock -f";
+  # 唯一来源：默认是 swaylock，shell 自带锁屏时由那个模块覆盖
+  # （见 modules/home/niri 的 internal.desktop.lockCommand）。
+  lockCmd = config.${namespace}.desktop.lockCommand;
   # niri 关闭显示器命令
   powerOffMonitors = "${pkgs.niri}/bin/niri msg action power-off-monitors";
 in
@@ -42,7 +44,9 @@ in
       general {
           lock_cmd = ${lockCmd}
           before_sleep_cmd = ${lockCmd}
-          after_sleep_cmd = ${powerOffMonitors}
+          # 不设 after_sleep_cmd：原来每次唤醒都立刻 power-off-monitors，
+          # 结果唤醒后屏幕是黑的，得先盲按一个键才亮——那一秒里打字看不见反馈，
+          # 很容易重按/漏字符，密码就错了。锁屏本身已经挡住了内容。
           ignore_dbus_inhibit = false
       }
 
