@@ -1,317 +1,371 @@
+--- a/src/server/dispatch.rs
++++ b/src/server/dispatch.rs
+@@ -1477,7 +1477,6 @@
+             (
+                 server,
+                 client,
+-                event::OutputScaleFactor::Output(1),
+                 event::OutputDimensions::default(),
+                 GlobalName(data.name),
+             ),
 --- a/src/server/event.rs
 +++ b/src/server/event.rs
-@@ -51,6 +51,17 @@
- #[derive(Copy, Clone)]
- pub(super) struct SurfaceScaleFactor(pub f64);
- 
-+/// 合成器最后一次要求这张 surface 使用的 scale（`wp_fractional_scale_v1`
-+/// 的 preferred_scale），与 `SurfaceScaleFactor` 分开保存。
-+///
-+/// `SurfaceScaleFactor` 是报给 X11 的值，混合 DPI 下会被抬到全局最大 scale。
-+/// 把它当作「这个输出的真实 scale」回写会自我强化：合成器给的整数
-+/// `wl_output.scale` 是向上取整的（1.75 会报成 2），于是被抬高的最大值永远
-+/// 降不回来，输出的 X11 尺寸和窗口尺寸会差一个比例，窗口右下角落到屏幕外。
-+/// 原始值单独留一份，登记输出时用它。
-+#[derive(Copy, Clone)]
-+pub(super) struct PreferredScaleFactor(pub f64);
-+
- #[derive(hecs::Bundle)]
- pub(super) struct SurfaceBundle {
-     pub client: client::wl_surface::WlSurface,
-@@ -94,20 +105,32 @@
+@@ -93,31 +93,23 @@
+             SurfaceEvents::Popup(event) => Self::popup_event(event, target, state),
              SurfaceEvents::FractionalScale(event) => match event {
                  wp_fractional_scale_v1::Event::PreferredScale { scale } => {
++                    // 只用它当「scale 可能该刷新了」的信号，取值一概不看：合成器
++                    // 给的是这张 surface 所在输出的 scale，而它属于哪块屏要等
++                    // wl_surface.enter 才知道 —— 协议不保证两者顺序（niri 实测就
++                    // 先发 preferred_scale）。X11 只有一个全局 scale，被一个时序
++                    // 不确定的值带偏就是整屏错位；真正的来源是各输出自己的
++                    // mode / logical_size，见 global_scale。
                      let state = state.deref_mut();
-+                    let raw = scale as f64 / 120.0;
-+                    // preferred_scale 早于 wl_surface.enter 到达，此刻还不知道这张
-+                    // surface 在哪个输出上，先把原始值记在 surface 上留给 enter 用。
-+                    let _ = state.world.insert(target, (PreferredScaleFactor(raw),));
-                     let entity = state.world.entity(target).unwrap();
+-                    let entity = state.world.entity(target).unwrap();
 -                    let factor = scale as f64 / 120.0;
-+                    let max_scale = max_output_scale(&state.world).max(raw);
-+                    let factor = if max_scale != raw || state.mixed_scale {
-+                        max_scale
-+                    } else {
-+                        raw
-+                    };
++                    let global = global_scale(&state.world);
                      debug!(
 -                        "{} scale factor: {}",
-+                        "{} scale factor: {} (raw {raw}, mixed {})",
-                         entity.get::<&WlSurface>().unwrap().id(),
+-                        entity.get::<&WlSurface>().unwrap().id(),
 -                        factor
-+                        factor,
-+                        state.mixed_scale,
++                        "{} preferred scale: {} (global {global})",
++                        state.world.get::<&WlSurface>(target).unwrap().id(),
++                        scale as f64 / 120.0,
                      );
- 
-                     entity.get::<&mut SurfaceScaleFactor>().unwrap().0 = factor;
- 
-+                    // 登记到输出上用 raw，不能用 factor：factor 已被抬到全局最大值，
-+                    // 回写会让这个最大值自我强化、再也降不下来。
-                     if let Some(OnOutput(output)) = entity.get::<&OnOutput>().as_deref().copied() {
-                         if update_output_scale(
-                             state.world.query_one(output).unwrap(),
+-
+-                    entity.get::<&mut SurfaceScaleFactor>().unwrap().0 = factor;
+-
+-                    if let Some(OnOutput(output)) = entity.get::<&OnOutput>().as_deref().copied() {
+-                        if update_output_scale(
+-                            state.world.query_one(output).unwrap(),
 -                            OutputScaleFactor::Fractional(factor),
-+                            OutputScaleFactor::Fractional(raw),
-                         ) {
-                             state.updated_outputs.push(output);
-                         }
-@@ -231,20 +254,44 @@
- 
-                     if state.fractional_scale.is_none() {
-                         let output_scale = output_data.get::<&OutputScaleFactor>().unwrap().get();
--                        data.get::<&mut SurfaceScaleFactor>().unwrap().0 = output_scale;
-+                        let max_scale = max_output_scale(&state.world).max(output_scale);
-+                        let scale = if max_scale != output_scale || state.mixed_scale {
-+                            max_scale
-+                        } else {
-+                            output_scale
-+                        };
-+                        debug!(
-+                            "{} entered output {}: output_scale={output_scale} mixed={} final_scale={scale}",
-+                            surface.id(),
-+                            output.id(),
-+                            state.mixed_scale,
-+                        );
-+                        data.get::<&mut SurfaceScaleFactor>().unwrap().0 = scale;
-                         drop(query);
-                         update_surface_viewport(
-                             &state.world,
-                             state.world.query_one(target).unwrap(),
-                         );
-                     } else {
--                        let scale = data.get::<&SurfaceScaleFactor>().unwrap();
-+                        // 用合成器给的原始 preferred scale 登记输出，而不是 surface 上的
-+                        // SurfaceScaleFactor（那是已经抬到全局最大值的副本）。
-+                        let raw = match data.get::<&PreferredScaleFactor>() {
-+                            Some(preferred) => preferred.0,
-+                            None => data.get::<&SurfaceScaleFactor>().unwrap().0,
-+                        };
-                         if update_output_scale(
-                             state.world.query_one(on_output.0).unwrap(),
--                            OutputScaleFactor::Fractional(scale.0),
-+                            OutputScaleFactor::Fractional(raw),
-                         ) {
-                             state.updated_outputs.push(on_output.0);
-                         }
-+                        // 登记完，全局最大值可能变小（整数的向上取整被真实值取代），
-+                        // surface 自己的 X11 scale 必须跟着重算，否则窗口仍按偏大的
-+                        // scale 尺寸化、超出所在输出，右下角点不到。
-+                        let max_scale = max_output_scale(&state.world).max(raw);
-+                        if max_scale != raw || state.mixed_scale {
-+                            data.get::<&mut SurfaceScaleFactor>().unwrap().0 = max_scale;
-+                        }
+-                        ) {
+-                            state.updated_outputs.push(output);
+-                        }
+-                    }
+-                    if entity.has::<WindowData>() {
+-                        update_surface_viewport(
+-                            &state.world,
+-                            state.world.query_one(target).unwrap(),
+-                        );
++                    if let Ok(mut factor) = state.world.get::<&mut SurfaceScaleFactor>(target) {
++                        factor.0 = global;
                      }
++                    update_surface_viewport(&state.world, target);
+                 }
+                 _ => unreachable!(),
+             },
+@@ -229,23 +221,9 @@
+                         connection.focus_window(*window, output);
+                     }
+ 
+-                    if state.fractional_scale.is_none() {
+-                        let output_scale = output_data.get::<&OutputScaleFactor>().unwrap().get();
+-                        data.get::<&mut SurfaceScaleFactor>().unwrap().0 = output_scale;
+-                        drop(query);
+-                        update_surface_viewport(
+-                            &state.world,
+-                            state.world.query_one(target).unwrap(),
+-                        );
+-                    } else {
+-                        let scale = data.get::<&SurfaceScaleFactor>().unwrap();
+-                        if update_output_scale(
+-                            state.world.query_one(on_output.0).unwrap(),
+-                            OutputScaleFactor::Fractional(scale.0),
+-                        ) {
+-                            state.updated_outputs.push(on_output.0);
+-                        }
+-                    }
++                    // surface 的 scale 由全局 scale 决定（新 surface 创建时就拿
++                    // current_scale，之后由 sync_x11_geometry 统一刷新），进入输出
++                    // 只影响它相对哪块屏定位，不参与 scale 计算。
                  }
                  cmd.insert_one(target, on_output);
-@@ -1023,6 +1070,172 @@
+             }
+@@ -300,10 +278,10 @@
+             let (scale_factor, window, window_data, role) = query.get().unwrap();
+ 
+             let window = *window;
+-            let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
+-            let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
++            let x = to_x11(pending.x.max(0), scale_factor.0) + window_data.output_offset.x;
++            let y = to_x11(pending.y.max(0), scale_factor.0) + window_data.output_offset.y;
+             let width = if pending.width > 0 {
+-                (pending.width as f64 * scale_factor.0) as u16
++                to_x11(pending.width, scale_factor.0) as u16
+             } else {
+                 window_data.attrs.dims.width
+             };
+@@ -311,7 +289,7 @@
+                 let mut logical_height = pending.height;
+                 if let SurfaceRole::Toplevel(Some(toplevel)) = role {
+                     if let Some(d) = &toplevel.decoration.satellite {
+-                        let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
++                        let surface_width = to_logical(width as i32, scale_factor.0);
+                         if d.will_draw_decorations(surface_width) {
+                             logical_height = (logical_height
+                                 - DecorationsDataSatellite::TITLEBAR_HEIGHT)
+@@ -319,7 +297,7 @@
+                         }
+                     }
+                 }
+-                (logical_height as f64 * scale_factor.0) as u16
++                to_x11(logical_height, scale_factor.0) as u16
+             } else {
+                 window_data.attrs.dims.height
+             };
+@@ -342,7 +320,7 @@
+             };
+             drop(query);
+             state.world.insert_one(target, pending).unwrap();
+-            update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
++            update_surface_viewport(&state.world, target);
+         }
+ 
+         let (surface, attach, callback) = state
+@@ -470,22 +448,24 @@
      }
  }
  
-+/// 这个输出的 X11 坐标相对合成器逻辑坐标的倍数：全局最大 scale / 它自己的 scale。
+-pub(super) fn update_surface_viewport(
+-    world: &World,
+-    mut surface_query: hecs::QueryOne<(
++pub(super) fn update_surface_viewport(world: &World, surface: Entity) {
++    let Ok(mut query) = world.query_one::<(
+         &WindowData,
+         &WpViewport,
+         &SurfaceScaleFactor,
+         Option<&mut SurfaceRole>,
+         &WlSurface,
+-    )>,
+-) {
+-    let (window_data, viewport, scale_factor, mut role, surface) = surface_query.get().unwrap();
++    )>(surface) else {
++        return;
++    };
++    let Some((window_data, viewport, scale_factor, mut role, surface)) = query.get() else {
++        return;
++    };
+     let dims = &window_data.attrs.dims;
+     let size_hints = &window_data.attrs.size_hints;
+ 
+-    let width = (dims.width as f64 / scale_factor.0).ceil() as i32;
+-    let height = (dims.height as f64 / scale_factor.0).ceil() as i32;
++    let width = to_logical(dims.width as i32, scale_factor.0);
++    let height = to_logical(dims.height as i32, scale_factor.0);
+     if width > 0 && height > 0 {
+         viewport.set_destination(width, height);
+     }
+@@ -1008,138 +988,157 @@
+     output.map(|o| world.get::<&OutputName>(o.0).unwrap().0.clone())
+ }
+ 
+-#[derive(Copy, Clone, PartialEq, Debug)]
+-pub(super) enum OutputScaleFactor {
+-    Output(i32),
+-    Fractional(f64),
++/// 逻辑坐标 → X11 像素。
 +///
-+/// 混合 DPI 下 X11 只有一个全局 scale，低 scale 的输出要按这个比例放大，让所有
-+/// 输出的 X11 像素落在同一个坐标系里。
-+fn output_scale_ratio(world: &World, output: Entity) -> f64 {
-+    let my_scale = world
-+        .get::<&OutputScaleFactor>(output)
-+        .map(|scale| scale.get())
-+        .unwrap_or(1.0);
-+    max_output_scale(world).max(my_scale) / my_scale
++/// 全局 scale 是个小数（比如 1.75），换算只留这一对函数。别处再各写一份、
++/// 有的截断有的向上取整，窗口尺寸就会在来回换算里抖一两个像素。
++pub(super) fn to_x11(logical: i32, scale: f64) -> i32 {
++    (logical as f64 * scale).round() as i32
 +}
 +
-+/// 把合成器给的逻辑坐标换算成 X11 坐标。
-+fn scaled_output_pos(world: &World, output: Entity, x: i32, y: i32) -> (i32, i32) {
-+    let ratio = output_scale_ratio(world, output);
-+    if (ratio - 1.0).abs() > f64::EPSILON {
-+        (
-+            (x as f64 * ratio).round() as i32,
-+            (y as f64 * ratio).round() as i32,
-+        )
-+    } else {
-+        (x, y)
++/// X11 像素 → 逻辑坐标。
++pub(super) fn to_logical(x11: i32, scale: f64) -> i32 {
++    if scale <= 0.0 {
++        return x11;
 +    }
++    (x11 as f64 / scale).round() as i32
 +}
 +
-+/// 把一个输出的 x 或 y 并进全局最小偏移，返回是否发生了变化。
-+fn consider_output_offset(value: i32, output: Entity, dim: &mut GlobalOutputOffsetDimension) -> bool {
-+    if value < dim.value {
-+        *dim = GlobalOutputOffsetDimension {
-+            owner: Some(output),
-+            value,
-+        };
-+        true
-+    } else if dim.owner == Some(output) && value > dim.value {
-+        // 另一个输出的位置可能比新值更小，交给调用方重算
-+        dim.owner = None;
-+        true
-+    } else {
-+        false
-+    }
-+}
-+
-+/// 全局 scale 变化后，把所有输出的 X11 几何按新值重算并重新播给 Xwayland。
++/// X11 唯一的全局 scale：所有输出里最大的那个。
 +///
-+/// 输出的 X11 尺寸和位置都是「合成器给的原始值 × 当期全局 scale」算好后缓存的。
-+/// 而合成器给的整数 `wl_output.scale` 是向上取整的（scale 1.75 报成 2），所以启动
-+/// 瞬间只有整数可用时算出的全局 scale 偏大，等第一张 surface 报出真实的
-+/// fractional scale 才降下来。此时若只改全局 scale 而不重算输出，就会留下一个比例
-+/// 差：窗口按新 scale 尺寸化，输出却仍按旧 scale 申报，多出来的那条区域不属于任何
-+/// 显示器、鼠标永远到不了 —— 表现就是窗口的边角点不中。
-+pub(super) fn rescale_outputs(
-+    world: &World,
-+    global_output_offset: &mut GlobalOutputOffset,
-+    connection: &mut impl XConnection,
-+) {
-+    let outputs: Vec<Entity> = world
++/// 取最大而不是上游的最小值：X11 只有一个 scale，低 DPI 屏拿到的是放大后的
++/// 结果、由合成器降采样，代价是画面发虚；取最小的话 HiDPI 屏要放大，X11 应用
++/// 在笔记本屏上会既糊又大出一圈。KWin 也是取最大。
++///
++/// 输入只有每个输出自己的 mode / logical_size，跟窗口、跟事件顺序都无关。
++pub(super) fn global_scale(world: &World) -> f64 {
++    world
 +        .query::<&OutputDimensions>()
 +        .iter()
-+        .map(|(output, _)| output)
-+        .collect();
-+
-+    // 1) 尺寸：按新比例重算存下来的原始 mode，整个 mode 列表重新播一遍
-+    for output in &outputs {
-+        let ratio = output_scale_ratio(world, *output);
-+        let Ok(server) = world.get::<&WlOutput>(*output) else {
-+            continue;
-+        };
-+        let Ok(mut dimensions) = world.get::<&mut OutputDimensions>(*output) else {
-+            continue;
-+        };
-+
-+        for (flags, width, height, refresh) in dimensions.modes.clone() {
-+            let scaled_width = (width as f64 * ratio).round() as i32;
-+            let scaled_height = (height as f64 * ratio).round() as i32;
-+            if flags
-+                .into_result()
-+                .is_ok_and(|f| f.contains(client::wl_output::Mode::Current))
-+            {
-+                dimensions.width = scaled_width;
-+                dimensions.height = scaled_height;
-+            }
-+            server.mode(convert_wenum(flags), scaled_width, scaled_height, refresh);
-+        }
-+
-+        if let Ok(xdg) = world.get::<&XdgOutputServer>(*output) {
-+            if dimensions.rotated_90 {
-+                xdg.logical_size(dimensions.height, dimensions.width);
-+            } else {
-+                xdg.logical_size(dimensions.width, dimensions.height);
-+            }
-+        }
-+    }
-+
-+    // 2) 位置：从原始逻辑坐标重算，并重新聚合全局最小偏移
-+    *global_output_offset = GlobalOutputOffset {
-+        x: GlobalOutputOffsetDimension {
-+            owner: None,
-+            value: i32::MAX,
-+        },
-+        y: GlobalOutputOffsetDimension {
-+            owner: None,
-+            value: i32::MAX,
-+        },
-+    };
-+    for output in &outputs {
-+        let Ok(dimensions) = world.get::<&OutputDimensions>(*output) else {
-+            continue;
-+        };
-+        let (raw_x, raw_y) = (dimensions.raw_x, dimensions.raw_y);
-+        drop(dimensions);
-+
-+        let (x, y) = scaled_output_pos(world, *output, raw_x, raw_y);
-+        if let Ok(mut dimensions) = world.get::<&mut OutputDimensions>(*output) {
-+            dimensions.x = x;
-+            dimensions.y = y;
-+        }
-+        consider_output_offset(x, *output, &mut global_output_offset.x);
-+        consider_output_offset(y, *output, &mut global_output_offset.y);
-+    }
-+
-+    // 3) 推给 Xwayland：位置 + 各自窗口的 output offset
-+    for output in &outputs {
-+        update_global_output_offset(*output, global_output_offset, world, connection);
-+    }
-+
-+    // 4) 已存在的 X11 窗口，它们的 SurfaceScaleFactor 也是按旧全局 scale 定的；
-+    //    不刷新的话下一次 reconfigure 仍会按偏大的 scale 尺寸化。
-+    let max_scale = max_output_scale(world);
-+    let surfaces: Vec<Entity> = world
-+        .query::<(&PreferredScaleFactor, &WindowData)>()
-+        .iter()
-+        .map(|(surface, _)| surface)
-+        .collect();
-+    for surface in surfaces {
-+        let raw = match world.get::<&PreferredScaleFactor>(surface) {
-+            Ok(raw) => raw.0,
-+            Err(_) => continue,
-+        };
-+        let scale = max_scale.max(raw);
-+        {
-+            let Ok(mut factor) = world.get::<&mut SurfaceScaleFactor>(surface) else {
-+                continue;
-+            };
-+            if (factor.0 - scale).abs() <= f64::EPSILON {
-+                continue;
-+            }
-+            factor.0 = scale;
-+        }
-+        update_surface_viewport(world, world.query_one(surface).unwrap());
-+    }
++        .map(|(_, dimensions)| dimensions.scale())
++        .fold(1.0, f64::max)
 +}
 +
-+/// Largest scale among the currently known outputs.
-+///
-+/// X11 only has one global scale, so in a mixed-DPI setup every X11 client gets the
-+/// largest output scale and the lower-DPI outputs downsample the result. Picking the
-+/// smallest scale instead (upstream's default) makes X11 apps blurry and oversized on
-+/// HiDPI outputs. This mirrors what KWin does.
-+pub(super) fn max_output_scale(world: &World) -> f64 {
++/// 是否有输出的 scale 跟全局 scale 不一致（只用于告警）。
++pub(super) fn has_mixed_scale(world: &World, scale: f64) -> bool {
 +    world
-+        .query::<&OutputScaleFactor>()
++        .query::<&OutputDimensions>()
 +        .iter()
-+        .map(|(_, scale)| scale.get())
-+        .fold(0.0, f64::max)
++        .any(|(_, dimensions)| (dimensions.scale() - scale).abs() > f64::EPSILON)
 +}
 +
- #[must_use]
- fn update_output_scale(
-     mut output_scale: hecs::QueryOne<&mut OutputScaleFactor>,
-@@ -1066,6 +1279,12 @@
++/// 合成器给的 `wl_output.geometry` 数据，原样转发给 Xwayland。
++struct WlGeometry {
++    physical_width: i32,
++    physical_height: i32,
++    subpixel: WEnum<client::wl_output::Subpixel>,
++    make: String,
++    model: String,
++    transform: WEnum<client::wl_output::Transform>,
+ }
+ 
+-impl OutputScaleFactor {
+-    pub(super) fn get(&self) -> f64 {
+-        match *self {
+-            Self::Output(o) => o as _,
+-            Self::Fractional(f) => f,
+-        }
+-    }
+-}
+-
+-#[must_use]
+-fn update_output_scale(
+-    mut output_scale: hecs::QueryOne<&mut OutputScaleFactor>,
+-    factor: OutputScaleFactor,
+-) -> bool {
+-    let Some(output_scale) = output_scale.get() else {
+-        return false;
+-    };
+-
+-    if matches!(output_scale, OutputScaleFactor::Fractional(..))
+-        && matches!(factor, OutputScaleFactor::Output(..))
+-    {
+-        return false;
+-    }
+-
+-    if *output_scale != factor {
+-        *output_scale = factor;
+-        return true;
+-    }
+-
+-    false
+-}
+-
+-enum OutputDimensionsSource {
+-    // The data in this variant is the values needed for the wl_output.geometry event.
+-    Wl {
+-        physical_width: i32,
+-        physical_height: i32,
+-        subpixel: WEnum<client::wl_output::Subpixel>,
+-        make: String,
+-        model: String,
+-        transform: WEnum<client::wl_output::Transform>,
+-    },
++/// 输出位置从哪来：`xdg_output` 的比 `wl_output.geometry` 的准。
++#[derive(Copy, Clone, PartialEq, Eq)]
++enum PositionSource {
++    Wl,
+     Xdg,
+ }
+ 
+ pub(super) struct OutputDimensions {
+-    source: OutputDimensionsSource,
++    geometry: Option<WlGeometry>,
++    position_source: PositionSource,
++    /// X11 里的矩形：逻辑坐标 × 全局 scale，由 sync_x11_geometry 算好后缓存。
++    /// width/height 跟 wl_output.mode 一一对应（未旋转），Xwayland 自己按
++    /// geometry 里的 transform 转。
+     pub x: i32,
+     pub y: i32,
      pub width: i32,
      pub height: i32,
      rotated_90: bool,
-+    // 以下是合成器给的原始值，没有乘全局 scale。x/y/width/height 是「原始值 ×
-+    // 当期全局 scale」算好后缓存的，而全局 scale 会变（见 rescale_outputs），
-+    // 所以原始值得留着才能重算。
++    // 合成器给的原始值，全部没乘全局 scale。X11 里的一切都由它们重算，
++    // 所以必须留着（见 sync_x11_geometry）。
 +    raw_x: i32,
 +    raw_y: i32,
++    logical_width: i32,
++    logical_height: i32,
++    mode_width: i32,
++    mode_height: i32,
++    /// `wl_output.scale`：整数且向上取整（1.75 报成 2）。只在 mode /
++    /// logical_size 还没到齐时兜底。
++    integer_scale: i32,
 +    modes: Vec<(WEnum<client::wl_output::Mode>, i32, i32, i32)>,
++}
++
++impl OutputDimensions {
++    /// 这个输出自己的 scale = 物理像素 / 逻辑尺寸。
++    ///
++    /// 两条都来自合成器（`wl_output.mode` 和 `xdg_output.logical_size`），是它
++    /// 排版时真正用的数，跟窗口、跟事件顺序都无关，所以每次算都是同一个值。
++    /// 合成器报的逻辑尺寸是截断过的，结果会差千分之零点几 —— 只要所有几何都用
++    /// 同一个全局 scale 去推，这点偏差就只是整块屏差一个像素。
++    fn scale(&self) -> f64 {
++        let (physical_width, physical_height) = if self.rotated_90 {
++            (self.mode_height, self.mode_width)
++        } else {
++            (self.mode_width, self.mode_height)
++        };
++        if physical_width <= 0
++            || physical_height <= 0
++            || self.logical_width <= 0
++            || self.logical_height <= 0
++        {
++            return self.integer_scale.max(1) as f64;
++        }
++        (physical_width as f64 / self.logical_width as f64)
++            .max(physical_height as f64 / self.logical_height as f64)
++    }
  }
  
  impl Default for OutputDimensions {
-@@ -1084,6 +1303,9 @@
+     fn default() -> Self {
+         Self {
+-            source: OutputDimensionsSource::Wl {
+-                physical_height: 0,
+-                physical_width: 0,
+-                subpixel: WEnum::Value(client::wl_output::Subpixel::Unknown),
+-                make: "<unknown>".to_string(),
+-                model: "<unknown>".to_string(),
+-                transform: WEnum::Value(client::wl_output::Transform::Normal),
+-            },
++            geometry: None,
++            position_source: PositionSource::Wl,
+             x: 0,
+             y: 0,
              width: 0,
              height: 0,
              rotated_90: false,
 +            raw_x: 0,
 +            raw_y: 0,
++            logical_width: 0,
++            logical_height: 0,
++            mode_width: 0,
++            mode_height: 0,
++            integer_scale: 1,
 +            modes: Vec::new(),
          }
      }
  }
-@@ -1107,17 +1329,16 @@
-             return;
-         }
  
-+        // Everything X11 sees lives in the coordinate space of the largest output
-+        // scale, so output positions have to be scaled by max_scale / this_scale.
-+        // 原始逻辑坐标留一份，全局 scale 变化时据此重算（见 rescale_outputs）。
-+        dimensions.raw_x = x;
-+        dimensions.raw_y = y;
-+        let (x, y) = scaled_output_pos(&state.world, output, x, y);
-+
-         let global_offset = &mut state.global_output_offset;
-         let mut maybe_update_dimension = |value, dim: &mut GlobalOutputOffsetDimension| {
+-fn update_output_offset(
++fn update_output_position(
+     output: Entity,
+-    source: OutputDimensionsSource,
++    source: PositionSource,
+     x: i32,
+     y: i32,
+     state: &mut ServerState<impl XConnection>,
+ ) {
+-    let connection = &mut state.connection;
+     let state = &mut state.inner;
+-    {
+-        let Ok(mut dimensions) = state.world.get::<&mut OutputDimensions>(output) else {
+-            return;
+-        };
+-        if matches!(source, OutputDimensionsSource::Wl { .. })
+-            && matches!(dimensions.source, OutputDimensionsSource::Xdg)
+-        {
+-            return;
+-        }
+-
+-        let global_offset = &mut state.global_output_offset;
+-        let mut maybe_update_dimension = |value, dim: &mut GlobalOutputOffsetDimension| {
 -            if value < dim.value {
 -                *dim = GlobalOutputOffsetDimension {
 -                    owner: Some(output),
@@ -321,35 +375,316 @@
 -            } else if dim.owner == Some(output) && value > dim.value {
 -                // Another output's position could be less than the new value, so recalculate
 -                dim.owner = None;
-+            if consider_output_offset(value, output, dim) {
-                 state.global_offset_updated = true;
+-                state.global_offset_updated = true;
+-            }
+-        };
+-
+-        maybe_update_dimension(x, &mut global_offset.x);
+-        maybe_update_dimension(y, &mut global_offset.y);
+-
+-        dimensions.source = source;
+-        dimensions.x = x;
+-        dimensions.y = y;
+-        debug!(
+-            "moving {} to {x}x{y}",
+-            state.world.get::<&WlOutput>(output).unwrap().id()
+-        );
++    let Ok(mut dimensions) = state.world.get::<&mut OutputDimensions>(output) else {
++        return;
++    };
++    if source == PositionSource::Wl && dimensions.position_source == PositionSource::Xdg {
++        return;
+     }
+-
+-    update_window_output_offsets(
+-        output,
+-        &state.global_output_offset,
+-        &state.world,
+-        connection,
++    dimensions.raw_x = x;
++    dimensions.raw_y = y;
++    dimensions.position_source = source;
++    drop(dimensions);
++    debug!(
++        "{} is at {x}x{y} (compositor logical)",
++        state.world.get::<&WlOutput>(output).unwrap().id()
+     );
++    state.updated_outputs.push(output);
+ }
+ 
+ fn update_window_output_offsets(
+@@ -1168,51 +1167,144 @@
+     }
+ }
+ 
+-pub(super) fn update_global_output_offset(
++/// 把所有输出的 X11 几何从合成器的原始数据重算，播给 Xwayland，并刷新已存在
++/// 窗口的 surface scale。返回当前的全局 scale。
++///
++/// 这是唯一一处「逻辑坐标 → X11 像素」的换算，输入只有合成器给的 mode /
++/// logical_size / logical_position。因此它幂等：同样的输入重复调用不会累积
++/// 误差，也不会像增量更新那样在某个窗口身上留下一个比例差。输出尺寸、位置、
++/// 全局 scale、每个窗口的 scale 一次算完 —— 分成几处各改一半，就会出现「按新
++/// scale 尺寸化、输出却还按旧 scale 申报」那种缝。
++pub(super) fn sync_x11_geometry(
++    world: &World,
++    global_output_offset: &mut GlobalOutputOffset,
++    connection: &mut impl XConnection,
++) -> f64 {
++    let scale = global_scale(world);
++    let outputs: Vec<Entity> = world
++        .query::<&OutputDimensions>()
++        .iter()
++        .map(|(output, _)| output)
++        .collect();
++
++    // 1) 每个输出的 X11 矩形 = 合成器逻辑坐标 × 全局 scale，并重新聚合
++    //    「所有输出里的最小偏移」——Xwayland 的坐标系从这里开始。
++    global_output_offset.x.value = i32::MAX;
++    global_output_offset.y.value = i32::MAX;
++    for output in &outputs {
++        let Ok(mut dimensions) = world.get::<&mut OutputDimensions>(*output) else {
++            continue;
++        };
++        // 这个输出的 X11 像素相对它自己物理像素的倍数。
++        let ratio = scale / dimensions.scale();
++        dimensions.x = to_x11(dimensions.raw_x, scale);
++        dimensions.y = to_x11(dimensions.raw_y, scale);
++        dimensions.width = to_x11(dimensions.mode_width, ratio);
++        dimensions.height = to_x11(dimensions.mode_height, ratio);
++        let (x, y) = (dimensions.x, dimensions.y);
++        drop(dimensions);
++
++        global_output_offset.x.value = global_output_offset.x.value.min(x);
++        global_output_offset.y.value = global_output_offset.y.value.min(y);
++    }
++    if outputs.is_empty() {
++        global_output_offset.x.value = 0;
++        global_output_offset.y.value = 0;
++    }
++
++    // 2) 播给 Xwayland，顺带刷新每个窗口的 output offset（弹窗定位要用）。
++    for output in &outputs {
++        announce_output(*output, scale, global_output_offset, world, connection);
++    }
++
++    // 3) 已存在窗口的 scale 也必须是这个全局值：不刷新的话下一次 configure
++    //    仍按旧 scale 尺寸化，窗口就比屏幕大一圈。
++    let surfaces: Vec<Entity> = world
++        .query::<(&SurfaceScaleFactor, &WindowData)>()
++        .iter()
++        .map(|(surface, _)| surface)
++        .collect();
++    for surface in surfaces {
++        {
++            let Ok(mut factor) = world.get::<&mut SurfaceScaleFactor>(surface) else {
++                continue;
++            };
++            if (factor.0 - scale).abs() <= f64::EPSILON {
++                continue;
++            }
++            factor.0 = scale;
++        }
++        update_surface_viewport(world, surface);
++    }
++
++    scale
++}
++
++/// 把一个输出的 mode / geometry / 逻辑尺寸播给 Xwayland，并刷新它上面各窗口的
++/// output offset（弹窗定位要用）。
++fn announce_output(
+     output: Entity,
++    scale: f64,
+     global_output_offset: &GlobalOutputOffset,
+     world: &World,
+     connection: &mut impl XConnection,
+ ) {
+-    let entity = world.entity(output).unwrap();
+-    let mut query = entity.query::<(&OutputDimensions, &WlOutput)>();
+-    let Some((dimensions, server)) = query.get() else {
++    let Ok(dimensions) = world.get::<&OutputDimensions>(output) else {
++        return;
++    };
++    let Ok(server) = world.get::<&WlOutput>(output) else {
+         return;
+     };
+ 
+-    let x = dimensions.x - global_output_offset.x.value;
+-    let y = dimensions.y - global_output_offset.y.value;
++    let ratio = scale / dimensions.scale();
++    let (width, height, rotated_90) = (dimensions.width, dimensions.height, dimensions.rotated_90);
++    let (x, y) = (
++        dimensions.x - global_output_offset.x.value,
++        dimensions.y - global_output_offset.y.value,
++    );
+ 
+-    match &dimensions.source {
+-        OutputDimensionsSource::Wl {
+-            physical_width,
+-            physical_height,
+-            subpixel,
+-            make,
+-            model,
+-            transform,
+-        } => {
+-            server.geometry(
+-                x,
+-                y,
+-                *physical_width,
+-                *physical_height,
+-                convert_wenum(*subpixel),
+-                make.clone(),
+-                model.clone(),
+-                convert_wenum(*transform),
+-            );
+-        }
+-        OutputDimensionsSource::Xdg => {
+-            entity
+-                .get::<&XdgOutputServer>()
+-                .unwrap()
+-                .logical_position(x, y);
++    for (flags, mode_width, mode_height, refresh) in dimensions.modes.clone() {
++        // 当前 mode 直接用算好的矩形，保证和窗口尺寸是同一组数。
++        let current = flags
++            .into_result()
++            .is_ok_and(|f| f.contains(client::wl_output::Mode::Current));
++        let (mode_width, mode_height) = if current {
++            (width, height)
++        } else {
++            (to_x11(mode_width, ratio), to_x11(mode_height, ratio))
++        };
++        server.mode(convert_wenum(flags), mode_width, mode_height, refresh);
++    }
++
++    // 位置和物理尺寸是两路信息：前者以 xdg_output 为准，后者只有 wl_output 有。
++    if let Some(geometry) = &dimensions.geometry {
++        server.geometry(
++            x,
++            y,
++            geometry.physical_width,
++            geometry.physical_height,
++            convert_wenum(geometry.subpixel),
++            geometry.make.clone(),
++            geometry.model.clone(),
++            convert_wenum(geometry.transform),
++        );
++    }
++
++    if let Ok(xdg) = world.get::<&XdgOutputServer>(output) {
++        xdg.logical_position(x, y);
++        // X11 坐标系里的「逻辑尺寸」：mode 是未旋转的，这里要用转过的。
++        if width > 0 && height > 0 {
++            if rotated_90 {
++                xdg.logical_size(height, width);
++            } else {
++                xdg.logical_size(width, height);
++            }
+         }
+     }
+ 
+     server.done();
+-    drop(query);
++    drop(dimensions);
++    drop(server);
+ 
+     update_window_output_offsets(output, global_output_offset, world, connection);
+ }
+@@ -1262,56 +1354,30 @@
+                 model,
+                 transform,
+             } => {
+-                update_output_offset(
+-                    target,
+-                    OutputDimensionsSource::Wl {
++                // transform 决定 scale 里 mode 的哪条边对逻辑宽高，必须在 sync
++                // 之前定下来。
++                if let Ok(mut dimensions) = state.world.get::<&mut OutputDimensions>(target) {
++                    dimensions.rotated_90 = transform.into_result().is_ok_and(|t| {
++                        matches!(
++                            t,
++                            client::wl_output::Transform::_90
++                                | client::wl_output::Transform::_270
++                                | client::wl_output::Transform::Flipped90
++                                | client::wl_output::Transform::Flipped270
++                        )
++                    });
++                    dimensions.geometry = Some(WlGeometry {
+                         physical_width,
+                         physical_height,
+                         subpixel,
+-                        make: make.clone(),
+-                        model: model.clone(),
++                        make,
++                        model,
+                         transform,
+-                    },
+-                    x,
+-                    y,
+-                    state,
+-                );
+-                let global_output_offset = state.global_output_offset;
+-
+-                let Ok((output, dimensions, xdg)) = state.world.query_one_mut::<(
+-                    &WlOutput,
+-                    &mut OutputDimensions,
+-                    Option<&XdgOutputServer>,
+-                )>(target) else {
+-                    return;
+-                };
+-
+-                output.geometry(
+-                    x - global_output_offset.x.value,
+-                    y - global_output_offset.y.value,
+-                    physical_width,
+-                    physical_height,
+-                    convert_wenum(subpixel),
+-                    make,
+-                    model,
+-                    convert_wenum(transform),
+-                );
+-                dimensions.rotated_90 = transform.into_result().is_ok_and(|t| {
+-                    matches!(
+-                        t,
+-                        client::wl_output::Transform::_90
+-                            | client::wl_output::Transform::_270
+-                            | client::wl_output::Transform::Flipped90
+-                            | client::wl_output::Transform::Flipped270
+-                    )
+-                });
+-                if let Some(xdg) = xdg {
+-                    if dimensions.rotated_90 {
+-                        xdg.logical_size(dimensions.height, dimensions.width);
+-                    } else {
+-                        xdg.logical_size(dimensions.width, dimensions.height);
+-                    }
++                    });
+                 }
++                update_output_position(target, PositionSource::Wl, x, y, state);
++                // 位置可能因为已由 xdg 覆盖而不更新，但 geometry 本身变了也得重播。
++                state.updated_outputs.push(target);
              }
-         };
-@@ -1319,6 +1540,12 @@
+             Event::Mode {
+                 flags,
+@@ -1319,37 +1385,40 @@
                  height,
                  refresh,
              } => {
-+                // Output dimensions are what X11 clients size themselves against, so in
-+                // a mixed-DPI setup report them in the largest output scale's space.
-+                let ratio = output_scale_ratio(&state.world, target);
-+                let scaled_width = (width as f64 * ratio).round() as i32;
-+                let scaled_height = (height as f64 * ratio).round() as i32;
-+
-                 let Ok((output, dimensions)) = state
-                     .world
-                     .query_one_mut::<(&WlOutput, &mut OutputDimensions)>(target)
-@@ -1326,15 +1553,30 @@
+-                let Ok((output, dimensions)) = state
+-                    .world
+-                    .query_one_mut::<(&WlOutput, &mut OutputDimensions)>(target)
+-                else {
++                let Ok(mut dimensions) = state.world.get::<&mut OutputDimensions>(target) else {
                      return;
                  };
- 
-+                // 原始 mode 存一份：全局 scale 变化时 rescale_outputs 要据此重算，
-+                // 并把整个 mode 列表按新比例重新播给 Xwayland。
+-
++                // 原始 mode 整个存一份：X11 尺寸 = mode × (全局 scale / 本屏
++                // scale)，全局 scale 一变就得按原值重算并重新播一遍。
 +                if !dimensions.modes.iter().any(|mode| {
 +                    mode.0 == flags && mode.1 == width && mode.2 == height && mode.3 == refresh
 +                }) {
 +                    dimensions.modes.push((flags, width, height, refresh));
 +                }
-+
                  if flags
                      .into_result()
                      .is_ok_and(|f| f.contains(client::wl_output::Mode::Current))
@@ -357,25 +692,91 @@
 -                    dimensions.width = width;
 -                    dimensions.height = height;
 -                    debug!("{} dimensions: {width}x{height}", output.id());
-+                    dimensions.width = scaled_width;
-+                    dimensions.height = scaled_height;
-+                    if (ratio - 1.0).abs() > f64::EPSILON {
-+                        debug!(
-+                            "{} dimensions: {width}x{height} -> {scaled_width}x{scaled_height} (mixed scale, ratio {ratio:.2})",
-+                            output.id(),
-+                        );
-+                    } else {
-+                        debug!("{} dimensions: {scaled_width}x{scaled_height}", output.id());
-+                    }
++                    dimensions.mode_width = width;
++                    dimensions.mode_height = height;
                  }
 -                output.mode(convert_wenum(flags), width, height, refresh);
-+                output.mode(convert_wenum(flags), scaled_width, scaled_height, refresh);
++                drop(dimensions);
++                state.updated_outputs.push(target);
              }
              Event::Scale { factor } => {
                  debug!(
+                     "{} scale: {factor}",
+                     state.world.get::<&WlOutput>(target).unwrap().id()
+                 );
+-                if update_output_scale(
+-                    state.world.query_one(target).unwrap(),
+-                    OutputScaleFactor::Output(factor),
+-                ) {
+-                    state.updated_outputs.push(target);
++                if let Ok(mut dimensions) = state.world.get::<&mut OutputDimensions>(target) {
++                    // 整数、向上取整（1.75 报成 2），只在拿不到 mode /
++                    // logical_size 时兜底。
++                    dimensions.integer_scale = factor;
+                 }
+                 if state.fractional_scale.is_none() {
+                     state.world.get::<&WlOutput>(target).unwrap().scale(factor);
+                 }
++                state.updated_outputs.push(target);
+             }
+             Event::Name { name } => {
+                 state
+@@ -1378,30 +1447,20 @@
+ 
+         match event {
+             Event::LogicalPosition { x, y } => {
+-                update_output_offset(target, OutputDimensionsSource::Xdg, x, y, state);
+-                if !state.global_offset_updated {
+-                    state
+-                        .world
+-                        .get::<&XdgOutputServer>(target)
+-                        .unwrap()
+-                        .logical_position(
+-                            x - state.global_output_offset.x.value,
+-                            y - state.global_output_offset.y.value,
+-                        );
+-                }
++                update_output_position(target, PositionSource::Xdg, x, y, state);
+             }
+-            Event::LogicalSize { .. } => {
+-                let Ok((xdg, dimensions)) = state
+-                    .world
+-                    .query_one_mut::<(&XdgOutputServer, &OutputDimensions)>(target)
+-                else {
++            Event::LogicalSize { width, height } => {
++                let Ok(mut dimensions) = state.world.get::<&mut OutputDimensions>(target) else {
+                     return;
+                 };
+-                if dimensions.rotated_90 {
+-                    xdg.logical_size(dimensions.height, dimensions.width);
+-                } else {
+-                    xdg.logical_size(dimensions.width, dimensions.height);
++                if dimensions.logical_width == width && dimensions.logical_height == height {
++                    return;
+                 }
++                // 逻辑尺寸是推本屏 scale 的另一半真值（另一半是当前 mode）。
++                dimensions.logical_width = width;
++                dimensions.logical_height = height;
++                drop(dimensions);
++                state.updated_outputs.push(target);
+             }
+             _ => simple_event_shunt! {
+                 state.world.get::<&XdgOutputServer>(target).unwrap(),
 --- a/src/server/mod.rs
 +++ b/src/server/mod.rs
-@@ -491,6 +491,7 @@
+@@ -404,7 +404,6 @@
+ 
+ #[derive(Copy, Clone, Default)]
+ struct GlobalOutputOffsetDimension {
+-    owner: Option<Entity>,
+     value: i32,
+ }
+ 
+@@ -487,10 +486,10 @@
+     last_kb_serial: Option<(client::wl_seat::WlSeat, u32)>,
+     activation_state: Option<ActivationState>,
+     global_output_offset: GlobalOutputOffset,
+-    global_offset_updated: bool,
      updated_outputs: Vec<Entity>,
      new_scale: Option<f64>,
      current_scale: f64,
@@ -383,7 +784,22 @@
  }
  
  impl<S: X11Selection> ServerState<NoConnection<S>> {
-@@ -600,6 +601,7 @@
+@@ -587,19 +586,13 @@
+             last_kb_serial: None,
+             activation_state,
+             global_output_offset: GlobalOutputOffset {
+-                x: GlobalOutputOffsetDimension {
+-                    owner: None,
+-                    value: 0,
+-                },
+-                y: GlobalOutputOffsetDimension {
+-                    owner: None,
+-                    value: 0,
+-                },
++                x: GlobalOutputOffsetDimension { value: 0 },
++                y: GlobalOutputOffsetDimension { value: 0 },
+             },
+-            global_offset_updated: false,
              updated_outputs: Vec::new(),
              new_scale: None,
              current_scale: 1.0,
@@ -391,29 +807,77 @@
              decoration_manager,
              world,
          };
-@@ -716,29 +718,45 @@
-                 }
+@@ -663,82 +656,28 @@
+                 .unwrap();
+         }
+ 
+-        if self.global_output_offset.x.owner.is_none()
+-            || self.global_output_offset.y.owner.is_none()
+-        {
+-            self.calc_global_output_offset();
+-            self.global_offset_updated = true;
+-        }
+-        if self.global_offset_updated {
+-            debug!(
+-                target: "output_offset",
+-                "updated global output offset: {}x{}",
+-                self.global_output_offset.x.value, self.global_output_offset.y.value
+-            );
+-            let state = &self.inner;
+-            for (e, _) in state.world.query::<&WlOutput>().iter() {
+-                event::update_global_output_offset(
+-                    e,
+-                    &state.global_output_offset,
+-                    &state.world,
+-                    &mut self.connection,
+-                );
+-            }
+-            self.global_offset_updated = false;
+-        }
+-
+         if !self.updated_outputs.is_empty() {
+-            for output in std::mem::take(&mut self.updated_outputs).iter() {
+-                let Ok(output_scale) = self.world.get::<&OutputScaleFactor>(*output) else {
+-                    continue;
+-                };
+-                if matches!(*output_scale, OutputScaleFactor::Output(..)) {
+-                    let mut surface_query = self
+-                        .world
+-                        .query::<(&OnOutput, &mut SurfaceScaleFactor)>()
+-                        .with::<(&WindowData, &WlSurface)>();
+-
+-                    let mut surfaces = vec![];
+-                    for (surface, (OnOutput(s_output), surface_scale)) in surface_query.iter() {
+-                        if s_output == output {
+-                            surface_scale.0 = output_scale.get();
+-                            surfaces.push(surface);
+-                        }
+-                    }
+-
+-                    drop(surface_query);
+-                    for surface in surfaces {
+-                        update_surface_viewport(
+-                            &self.world,
+-                            self.world.query_one(surface).unwrap(),
+-                        );
+-                    }
+-                }
++            self.updated_outputs.clear();
++            // 输出数据变了：X11 几何、全局 scale、每个窗口的 scale 一起重算。
++            let scale = {
++                let Self { inner, connection } = self;
++                sync_x11_geometry(&inner.world, &mut inner.global_output_offset, connection)
++            };
++            if (scale - self.current_scale).abs() > f64::EPSILON {
++                debug!("Using new scale {scale}");
++                self.current_scale = scale;
              }
++            // XSETTINGS 的 DPI 也要跟着走。
++            self.new_scale = Some(scale);
  
 -            let mut mixed_scale = false;
 -            let mut scale;
-+            // 全局 scale 变了就得重算所有输出的 X11 几何，先记下旧值。
-+            let previous_scale = self.current_scale;
-+            let new_scale = {
-+                let mut mixed_scale = false;
-+                let mut scale = None;
-+
-+                let mut outputs = self.world.query_mut::<&OutputScaleFactor>().into_iter();
-+                if let Some((_, output_scale)) = outputs.next() {
-+                    let mut s = output_scale.get();
-+
-+                    for (_, output_scale) in outputs {
-+                        if output_scale.get() != s {
-+                            mixed_scale = true;
-+                            s = s.max(output_scale.get());
-+                        }
-+                    }
- 
+-
 -            let mut outputs = self.world.query_mut::<&OutputScaleFactor>().into_iter();
 -            if let Some((_, output_scale)) = outputs.next() {
 -                scale = output_scale.get();
@@ -422,50 +886,106 @@
 -                    if output_scale.get() != scale {
 -                        mixed_scale = true;
 -                        scale = scale.min(output_scale.get());
-+                    if mixed_scale {
-+                        warn!(
-+                            "Mixed output scales detected, giving X11 clients the largest scale ({s}x). Lower-DPI outputs will downsample."
-+                        );
-                     }
+-                    }
 -                }
- 
+-
 -                if mixed_scale {
--                    warn!(
++            let mixed = has_mixed_scale(&self.world, scale);
++            if mixed != self.mixed_scale {
++                self.mixed_scale = mixed;
++                if mixed {
+                     warn!(
 -                        "Mixed output scales detected, choosing to give apps the smallest detected scale ({scale}x)"
--                    );
-+                    debug!("Using new scale {s}");
-+                    scale = Some((s, mixed_scale));
++                        "Mixed output scales detected, giving X11 clients the largest scale ({scale}x). Lower-DPI outputs will downsample."
+                     );
                  }
 -
 -                debug!("Using new scale {scale}");
-+                scale
-+            };
-+            if let Some((scale, mixed_scale)) = new_scale {
-                 self.new_scale = Some(scale);
-                 self.current_scale = scale;
-+                self.mixed_scale = mixed_scale;
-+
-+                if (scale - previous_scale).abs() > f64::EPSILON {
-+                    // 直接 &self.world 与 &mut self.connection 会分别走 Deref 和
-+                    // DerefMut 借走整个 self，这里按字段拆开。
-+                    let Self { inner, connection } = self;
-+                    rescale_outputs(&inner.world, &mut inner.global_output_offset, connection);
-+                }
+-                self.new_scale = Some(scale);
+-                self.current_scale = scale;
              }
          }
  
-@@ -1126,8 +1144,8 @@
-                     ((event.y() as i32 - win.output_offset.y) as f64 / scale_factor.0) as i32,
+@@ -846,9 +785,8 @@
+         for (entity, name) in query.iter() {
+             if *name == global {
+                 self.updated_outputs.push(*entity);
+-                self.world
+-                    .remove::<(OutputScaleFactor, OutputDimensions)>(*entity)
+-                    .unwrap();
++                // 输出没了：sync 会按剩下的输出重算，这里只清状态。
++                let _ = self.world.remove_one::<OutputDimensions>(*entity);
+                 let query = self
+                     .world
+                     .query_mut::<&OnOutput>()
+@@ -860,14 +798,6 @@
+                         self.world.remove_one::<OnOutput>(*e).unwrap();
+                     }
+                 }
+-                if self.global_output_offset.x.owner == Some(*entity) {
+-                    self.global_offset_updated = true;
+-                    self.global_output_offset.x.owner = None;
+-                }
+-                if self.global_output_offset.y.owner == Some(*entity) {
+-                    self.global_offset_updated = true;
+-                    self.global_output_offset.y.owner = None;
+-                }
+                 break;
+             }
+         }
+@@ -1122,12 +1052,12 @@
+         match role {
+             SurfaceRole::Popup(Some(popup)) => {
+                 popup.positioner.set_offset(
+-                    ((event.x() as i32 - win.output_offset.x) as f64 / scale_factor.0) as i32,
+-                    ((event.y() as i32 - win.output_offset.y) as f64 / scale_factor.0) as i32,
++                    to_logical(event.x() as i32 - win.output_offset.x, scale_factor.0),
++                    to_logical(event.y() as i32 - win.output_offset.y, scale_factor.0),
                  );
                  popup.positioner.set_size(
 -                    1.max((event.width() as f64 / scale_factor.0) as i32),
 -                    1.max((event.height() as f64 / scale_factor.0) as i32),
-+                    1.max((event.width() as f64 / scale_factor.0).ceil() as i32),
-+                    1.max((event.height() as f64 / scale_factor.0).ceil() as i32),
++                    1.max(to_logical(event.width() as i32, scale_factor.0)),
++                    1.max(to_logical(event.height() as i32, scale_factor.0)),
                  );
                  popup.popup.reposition(&popup.positioner, 0);
              }
-@@ -1464,29 +1482,24 @@
+@@ -1136,7 +1066,7 @@
+                 win.attrs.dims.height = dims.height;
+                 drop(query);
+                 drop(win);
+-                update_surface_viewport(&self.world, self.world.query_one(data.entity()).unwrap());
++                update_surface_viewport(&self.world, data.entity());
+             }
+             other => warn!("Non popup ({other:?}) being reconfigured, behavior may be off."),
+         }
+@@ -1377,25 +1307,6 @@
+         });
+     }
+ 
+-    fn calc_global_output_offset(&mut self) {
+-        self.global_output_offset.x.value = i32::MAX;
+-        self.global_output_offset.y.value = i32::MAX;
+-        for (entity, dimensions) in self.world.query_mut::<&OutputDimensions>() {
+-            if dimensions.x < self.global_output_offset.x.value {
+-                self.global_output_offset.x = GlobalOutputOffsetDimension {
+-                    owner: Some(entity),
+-                    value: dimensions.x,
+-                }
+-            }
+-            if dimensions.y < self.global_output_offset.y.value {
+-                self.global_output_offset.y = GlobalOutputOffsetDimension {
+-                    owner: Some(entity),
+-                    value: dimensions.y,
+-                }
+-            }
+-        }
+-    }
+-
+     /// Creates the appropriate xdg role (toplevel or popup) for the given window.
+     /// Returns `true` if the created window is a toplevel.
+     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
+@@ -1464,29 +1375,24 @@
          splash: bool,
      ) -> ToplevelData {
          let window = self.world.get::<&WindowData>(entity).unwrap();
@@ -507,7 +1027,7 @@
  
          let group = window.attrs.group.and_then(|win| {
              let id = self.windows.get(&win).copied()?;
-@@ -1581,7 +1594,7 @@
+@@ -1581,7 +1487,7 @@
              b.run_on(&mut self.world);
          }
  
@@ -516,7 +1036,7 @@
              xdg: XdgSurfaceData {
                  surface: xdg,
                  configured: false,
-@@ -1593,7 +1606,30 @@
+@@ -1593,10 +1499,37 @@
                  wl: wl_decoration,
                  satellite: sat_decoration,
              },
@@ -534,8 +1054,8 @@
 +                // use fixed size as a heurisitc to display those windows on a seperate floating
 +                // level.
 +                // https://yalter.github.io/niri/Floating-Windows.html
-+                let width = 1.max((window_dims.width as f64 / scale).ceil() as i32);
-+                let height = 1.max((window_dims.height as f64 / scale).ceil() as i32);
++                let width = 1.max(to_logical(window_dims.width as i32, scale));
++                let height = 1.max(to_logical(window_dims.height as i32, scale));
 +                toplevel_data.toplevel.set_min_size(width, height);
 +                toplevel_data.toplevel.set_max_size(width, height);
 +            } else if let Some(hints) = &size_hints {
@@ -547,33 +1067,32 @@
      }
  
      fn create_popup(&mut self, entity: Entity, xdg: XdgSurface, parent: x::Window) -> PopupData {
-@@ -1609,32 +1645,45 @@
++        // 一个 X11 弹窗是它父窗口在 X11 坐标系里的子窗口，和父窗口共用一个
++        // scale：X11 只有一个全局 scale。父窗口的 scale 也是这个值。
++        let use_scale = global_scale(&self.world);
++
+         let mut query = self
+             .world
+             .query_one::<(&WindowData, &mut SurfaceScaleFactor)>(entity)
+@@ -1605,36 +1538,34 @@
+         let (window, scale) = query.get().unwrap();
+         let mut parent_query = self
+             .world
+-            .query_one::<(&WindowData, &SurfaceScaleFactor, &SurfaceRole)>(self.windows[&parent])
++            .query_one::<(&WindowData, &SurfaceRole)>(self.windows[&parent])
              .unwrap();
-         let (parent_window, parent_scale, parent_role) = parent_query.get().unwrap();
+-        let (parent_window, parent_scale, parent_role) = parent_query.get().unwrap();
++        let (parent_window, parent_role) = parent_query.get().unwrap();
          let parent_dims = parent_window.attrs.dims;
 -        let initial_scale = parent_scale.0;
-+        let parent_scale_factor = parent_scale.0;
-         *scale = *parent_scale;
+-        *scale = *parent_scale;
++        *scale = SurfaceScaleFactor(use_scale);
  
-+        // A popup is an X11 child of its parent toplevel, so it lives in the same
-+        // coordinate space: keep the parent's scale, unless the mixed-DPI setup forces
-+        // the larger global scale.
-+        let use_scale = {
-+            let max_scale = max_output_scale(&self.world).max(parent_scale_factor);
-+            if max_scale != parent_scale_factor || self.mixed_scale {
-+                *scale = SurfaceScaleFactor(max_scale);
-+                max_scale
-+            } else {
-+                parent_scale_factor
-+            }
-+        };
-+
          debug!(
 -            "creating popup ({:?}) {:?} {:?} {:?} {entity:?} (scale: {initial_scale})",
-+            "creating popup ({:?}) parent={:?} parent_scale={parent_scale_factor} mixed={} use_scale={use_scale} dims={:?}",
++            "creating popup ({:?}) parent={:?} scale={use_scale} dims={:?}",
              *self.world.get::<&x::Window>(entity).unwrap(),
              parent,
-+            self.mixed_scale,
              window.attrs.dims,
 -            xdg.id()
          );
@@ -582,13 +1101,13 @@
          positioner.set_size(
 -            1.max((window.attrs.dims.width as f64 / initial_scale) as i32),
 -            1.max((window.attrs.dims.height as f64 / initial_scale) as i32),
-+            1.max((window.attrs.dims.width as f64 / use_scale).ceil() as i32),
-+            1.max((window.attrs.dims.height as f64 / use_scale).ceil() as i32),
++            1.max(to_logical(window.attrs.dims.width as i32, use_scale)),
++            1.max(to_logical(window.attrs.dims.height as i32, use_scale)),
          );
 -        let x = ((window.attrs.dims.x - parent_dims.x) as f64 / initial_scale) as i32;
 -        let y = ((window.attrs.dims.y - parent_dims.y) as f64 / initial_scale) as i32;
-+        let x = ((window.attrs.dims.x - parent_dims.x) as f64 / use_scale) as i32;
-+        let y = ((window.attrs.dims.y - parent_dims.y) as f64 / use_scale) as i32;
++        let x = to_logical(window.attrs.dims.x as i32 - parent_dims.x as i32, use_scale);
++        let y = to_logical(window.attrs.dims.y as i32 - parent_dims.y as i32, use_scale);
          positioner.set_offset(x, y);
          positioner.set_anchor(Anchor::TopLeft);
          positioner.set_gravity(Gravity::BottomRight);
@@ -597,8 +1116,8 @@
              0,
 -            (parent_window.attrs.dims.width as f64 / initial_scale) as i32,
 -            (parent_window.attrs.dims.height as f64 / initial_scale) as i32,
-+            (parent_window.attrs.dims.width as f64 / use_scale).ceil() as i32,
-+            (parent_window.attrs.dims.height as f64 / use_scale).ceil() as i32,
++            to_logical(parent_window.attrs.dims.width as i32, use_scale),
++            to_logical(parent_window.attrs.dims.height as i32, use_scale),
          );
          positioner
              .set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
