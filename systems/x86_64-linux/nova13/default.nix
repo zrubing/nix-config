@@ -459,6 +459,14 @@ in
     "k0sWritableEtc"
   ];
   environment.etc."k0s/k0s.yaml".enable = lib.mkForce false;
+
+  # pod 用的 resolv.conf：不含 search 域。理由与 zen14 同（宿主机 EasyTier
+  # magic DNS 会把 et.net 写成 search domain，而该域有通配符 A 记录）。
+  environment.etc."kubelet-resolv.conf".text = ''
+    nameserver 223.5.5.5
+    nameserver 223.6.6.6
+  '';
+
   environment.etc."k0s/containerd.d/mirrors.toml".text = ''
     # zot.zot mirror 已删（2026-08-14 zot 退役）
 
@@ -516,7 +524,7 @@ in
     #    Local ⇒ 命中本机实例）；第二值 10.112.0.10 是兜底。
     #    完整理由、k0s 不支持 worker profile 覆盖 clusterDNS 的依据、
     #    以及另一仓库的对应声明，见 zen14/default.nix 同一处的注释。
-    extraArgs = ''--kubelet-extra-args="--cluster-dns=10.119.194.33 --node-ip=${nodeIp} --node-labels=wants-role/build=,wants-role/proxy= --register-with-taints=dedicated=nova13:NoSchedule --eviction-hard=memory.available<100Mi,nodefs.available<5%,nodefs.inodesFree<5%,imagefs.available<5% --image-gc-high-threshold=95 --image-gc-low-threshold=90 --eviction-pressure-transition-period=5m"'';
+    extraArgs = ''--kubelet-extra-args="--cluster-dns=10.119.194.33 --resolv-conf=/etc/kubelet-resolv.conf --node-ip=${nodeIp} --node-labels=wants-role/build=,wants-role/proxy= --register-with-taints=dedicated=nova13:NoSchedule --eviction-hard=memory.available<100Mi,nodefs.available<5%,nodefs.inodesFree<5%,imagefs.available<5% --image-gc-high-threshold=95 --image-gc-low-threshold=90 --eviction-pressure-transition-period=5m"'';
     spec.api.address = "0.0.0.0";
     spec.workerProfiles = [
       {
