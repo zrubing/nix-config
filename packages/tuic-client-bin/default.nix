@@ -5,16 +5,16 @@
 }:
 
 let
-  version = "2.1.0";
+  version = "2.2.0";
 
   binaries = {
     x86_64-linux = {
       artifact = "tuic-client-x86_64-linux-musl";
-      hash = "sha256-YaP8nqIKdQ1MxKpPBoCk8V2rgBx8iS3qZm/3mLqeWPw=";
+      hash = "sha256-mNByYllXPPDgGJJzg20Z3o0riCTKsPFwwGclqpVPCVM=";
     };
     aarch64-linux = {
       artifact = "tuic-client-aarch64-linux-musl";
-      hash = "sha256-fpqDWXc4I2tSWLfw6/AmxyHJBDxNkIA9/swqolV0Qe4=";
+      hash = "sha256-jASj2XZv0zh8ksBFXPloi1MuJ3dLBuq0OyQW7WvJuTU=";
     };
   };
 
