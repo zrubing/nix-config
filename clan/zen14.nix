@@ -204,6 +204,37 @@
     '';
   };
 
+  # Antigravity CLI（agy，home packages 的 pkgs-nix-ai.antigravity-cli）的中转。
+  # agy 走自己的 enterprise gateway 模式：官方文档的 AGY_LLM_GATEWAY_* 环境变量
+  # （https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway）。
+  # 线协议固定 openai（default.env 里显式 export）：agy 自己拼 /v1/chat/completions
+  # 与 /v1/models，所以 url 只写网关**根地址**，不带 /v1、不带 /v1beta。
+  # 消费方：home sops 渲染进 default.env，终端里启动的 agy 直接生效。
+  # 换值：clan vars set zen14 agy-relay-url/url（或 agy-relay-key/api-key）
+  clan.core.vars.generators.agy-relay-url = {
+    prompts.url = {
+      description = "Antigravity CLI gateway base URL (https://host, no /v1)";
+      type = "line";
+    };
+    files.url.secret = true;
+
+    script = ''
+      tr -d '\n' < $prompts/url > $out/url
+    '';
+  };
+
+  clan.core.vars.generators.agy-relay-key = {
+    prompts.api-key = {
+      description = "Antigravity CLI gateway API key";
+      type = "hidden";
+    };
+    files.api-key.secret = true;
+
+    script = ''
+      tr -d '\n' < $prompts/api-key > $out/api-key
+    '';
+  };
+
   # DSH MCP 端点的持有者令牌（dsh-mcp-btwy 在常驻 Harness 上发布 /mcp）。
   # 外部 harness（Hermes）用 Authorization: Bearer 调用；必须是固定值，否则
   # 插件每次启动都会重新生成，外部配置随之失效。

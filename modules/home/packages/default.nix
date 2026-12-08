@@ -133,6 +133,8 @@ in {
         #pkgs-nix-ai.beads
         #pkgs-nix-ai.catnip
         pkgs-nix-ai.opencode
+        # Google Antigravity CLI（unfree 预编译二进制，命令名 agy）
+        pkgs-nix-ai.antigravity-cli
         pkgs-nix-ai.but
         pkgs-nix-ai.agent-browser
         #pkgs-nix-ai.coding-agent-search
