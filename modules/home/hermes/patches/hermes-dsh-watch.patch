@@ -1,7 +1,7 @@
 diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 --- a/gateway/dsh_watch.py	1970-01-01 08:00:00.000000000 +0800
-+++ b/gateway/dsh_watch.py	2026-12-08 16:00:23.083617937 +0800
-@@ -0,0 +1,358 @@
++++ b/gateway/dsh_watch.py	2026-12-08 17:20:00.973262794 +0800
+@@ -0,0 +1,411 @@
 +"""Push progress and completion for DSH sessions that were started detached.
 +
 +``dsh_run_prompt(wait=false)`` / ``dsh_continue_session(wait=false)`` return as soon as the
@@ -33,6 +33,7 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +import contextlib
 +import json
 +import logging
++import re
 +import threading
 +import time
 +from typing import Any, Optional
@@ -43,6 +44,29 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +_DETACHED_TOOLS = ("dsh_run_prompt", "dsh_continue_session")
 +# A watch gives up after this many consecutive transport/parse failures.
 +_MAX_CONSECUTIVE_ERRORS = 6
++
++# Tool arguments seen at ``tool.started`` and consumed at ``tool.completed``: the completion
++# event carries the result but not the arguments, and the prompt is the only human label a
++# detached run has. Bounded so a long turn cannot grow it without limit.
++_ARGS_LOCK = threading.Lock()
++_ARGS: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
++_ARGS_MAX = 64
++
++
++def _remember_args(call_id: str, args: dict) -> None:
++    if not call_id or not isinstance(args, dict):
++        return
++    with _ARGS_LOCK:
++        _ARGS[call_id] = args
++        while len(_ARGS) > _ARGS_MAX:
++            _ARGS.popitem(last=False)
++
++
++def _take_args(call_id: str) -> dict:
++    if not call_id:
++        return {}
++    with _ARGS_LOCK:
++        return _ARGS.pop(call_id, {}) or {}
 +
 +
 +def _watch_config() -> dict:
@@ -99,7 +123,30 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +    return inner if isinstance(inner, dict) else None
 +
 +
-+def maybe_start(progress, tool_name: str, result_text: Any) -> None:
++def observe_tool_event(progress, event_type: str, tool_name: str, args: Any, kwargs: dict) -> None:
++    """Feed one tool lifecycle event: remember the prompt early, start the watch on completion."""
++    short = str(tool_name or "").split("__")[-1]
++    if short not in _DETACHED_TOOLS:
++        return
++    call_id = str((kwargs or {}).get("tool_call_id") or "")
++    if event_type == "tool.started":
++        _remember_args(call_id, args if isinstance(args, dict) else {})
++        return
++    if event_type == "tool.completed":
++        maybe_start(progress, tool_name, (kwargs or {}).get("result"), call_id)
++
++
++def _label_from(args: dict, session_id: str) -> str:
++    """One line a human can recognise: the prompt's first meaningful line, else the session id."""
++    prompt = str((args or {}).get("prompt") or "").strip()
++    for raw in prompt.splitlines():
++        line = re.sub(r"\s+", " ", raw.strip().strip("`").strip()).strip()
++        if line:
++            return line[:40] + ("…" if len(line) > 40 else "")
++    return f"session {session_id[-8:]}"
++
++
++def maybe_start(progress, tool_name: str, result_text: Any, tool_call_id: str = "") -> None:
 +    """Start a watcher when a detached DSH call just returned. Never raises into the turn."""
 +    try:
 +        short = str(tool_name or "").split("__")[-1]
@@ -126,7 +173,10 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +        current = tasks.get(session_id)
 +        if current is not None and not current.done():
 +            return
-+        watcher = DshWatch(runner=runner, source=source, session_id=session_id, config=config)
++        label = _label_from(_take_args(tool_call_id), session_id)
++        watcher = DshWatch(
++            runner=runner, source=source, session_id=session_id, config=config, label=label,
++        )
 +        future = progress._schedule(watcher.run(), f"dsh watch {session_id}")
 +        if future is None:
 +            return
@@ -146,11 +196,12 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +class DshWatch:
 +    """One detached Harness session: one editable chat bubble, one completion wake."""
 +
-+    def __init__(self, *, runner, source, session_id: str, config: dict):
++    def __init__(self, *, runner, source, session_id: str, config: dict, label: str = ""):
 +        self.runner = runner
 +        self.source = source
 +        self.session_id = session_id
 +        self.config = config
++        self.label = label
 +        self.started = time.monotonic()
 +        self.lines: collections.deque = collections.deque(maxlen=int(config["lines"]))
 +        self.lock = threading.Lock()
@@ -227,6 +278,8 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +        parts = [f"{header} · {self._fmt_elapsed()}"]
 +        if actions:
 +            parts[0] += f" · {actions} 个动作"
++        if self.label:
++            parts.append(f"📋 {self.label}")
 +        parts.extend(f"⚙️ {line}" for line in lines)
 +        return "\n".join(parts)
 +
@@ -363,17 +416,18 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 Binary files a/gateway/__pycache__/dsh_watch.cpython-312.pyc and b/gateway/__pycache__/dsh_watch.cpython-312.pyc differ
 diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
 --- a/gateway/run_turn_progress.py	2026-12-08 15:54:44.608945860 +0800
-+++ b/gateway/run_turn_progress.py	2026-12-08 15:53:50.625235812 +0800
-@@ -171,6 +171,12 @@
++++ b/gateway/run_turn_progress.py	2026-12-08 17:20:08.143232403 +0800
+@@ -171,6 +171,13 @@
          if event_type == "subagent.complete":
              self._progress_subagent_notice(preview, kwargs)
              return
 +        # A detached DSH run (`wait=false`) returns before its first tool call, so the progress
-+        # stream that would have carried it is already closed. Start a gateway-side watcher that
-+        # re-arms `dsh_wait_session` and reports progress/completion into this chat.
-+        if event_type == "tool.completed":
++        # stream that would have carried it is already closed. Feed the started/completed pair to
++        # the watcher: it remembers the prompt (the only human label a detached run has) and then
++        # re-arms `dsh_wait_session` to report progress/completion into this chat.
++        if event_type in ("tool.started", "tool.completed"):
 +            from gateway import dsh_watch
-+            dsh_watch.maybe_start(self, tool_name, kwargs.get("result"))
++            dsh_watch.observe_tool_event(self, event_type, tool_name, args, kwargs)
          self._progress_live_status(event_type, tool_name, args)
          # "log" mode: append tool.started lines to the log queue, silent in chat. Handled before
          # the progress_queue guard because log mode runs without a chat progress queue.
