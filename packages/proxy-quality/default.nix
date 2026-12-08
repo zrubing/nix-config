@@ -119,7 +119,10 @@ writeShellApplication {
       --exclude-suffix <后缀> 跳过 tag 以该后缀结尾的候选（可重复，如 -v6）
       --quick                只测当前节点做存活检查：正常就静默退出，
                              连续失败 --quick-fails 次才切到历史评分最优
-      --quick-fails <次数>    快速模式下的失败阈值（默认 2）
+      --quick-fails <次数>    连续失败多少次算「死」（默认 2）。快速模式下当前节点
+                              达到该次数就切走，并且连续失败达到该次数的节点不再被
+                              选为新目标。EWMA 只代表历史吞吐，不代表现在还活着，
+                              两件事不能混在一个排序键里。
       --dry-run              只测不切
 
     说明:
@@ -539,9 +542,23 @@ writeShellApplication {
       since="$(jq -r --arg g "$group" '.[$g].since // 0' "$state")"
     fi
     # best 只在当前候选里挑（live_json）：state 里可能还留着保鲜期内的退役条目。
+    #
+    # fails 是硬门槛，不是排序键的一部分。只按 ewma 排序的后果（2026-12-08 实测）：
+    # 港节点整台服务挂掉（ping 通、443/8900/12001 全闭），但它的 ewma 是死之前
+    # 攒下来的最高分（港-tuic-v6 288022 / 港-hy2-v6 282195，活着的 美-1-tuic
+    # 只有 207683）。于是 quick 每 57 秒在「港-tuic-v6 ↔ 港-hy2-v6」之间来回切，
+    # 一小时切了 17 次，从没去看过活着但评分更低的美节点 —— 两个死节点轮流当
+    # 「历史最优」。ewma 的 α 由 --interval/--tau 推导（30min/50min → α≈0.45），
+    # 死节点要连掉三轮才让位，实测从整台挂掉到自动切走用了 75 分钟。
+    #
+    # 全量轮的门槛是 0 而不是「< quick-fails」：这一轮的测量刚刚发生，fails >= 1
+    # 就是「现在测不通」，不该再给它一次当目标的机会（否则第一轮挂掉时它会因为
+    # 只有 1 次失败而继续被选中，白等 30 分钟）。恢复靠下一轮测通把 fails 清零。
     best="$(jq -r --arg g "$group" --argjson live "$live_json" '
       .[$g].nodes | to_entries
-      | map(select(.value.ewma > 0 and (.key as $k | $live | index($k))))
+      | map(select(.value.ewma > 0
+                   and (.value.fails // 0) == 0
+                   and (.key as $k | $live | index($k))))
       | sort_by(-.value.ewma) | .[0].key // empty' "$state")"
 
     if [ -z "$best" ]; then
@@ -558,15 +575,17 @@ writeShellApplication {
       if [ "$cur_fails" -lt "$quick_fails" ]; then
         return 0
       fi
-      # 连续失败才算死。切到历史评分最优（排除当前，同样只限候选集），
+      # 连续失败才算死。切到历史评分最优（排除当前，同样只限候选集，
+      # 同样要求没被判死 —— 否则就是从一个死节点切到另一个死节点），
       # 不受驻留期约束。
-      best="$(jq -r --arg g "$group" --arg c "$cur" --argjson live "$live_json" '
+      best="$(jq -r --arg g "$group" --arg c "$cur" --argjson live "$live_json" --argjson maxf "$quick_fails" '
         .[$g].nodes | to_entries
         | map(select(.value.ewma > 0 and .key != $c
+                     and (.value.fails // 0) < $maxf
                      and (.key as $k | $live | index($k))))
         | sort_by(-.value.ewma) | .[0].key // empty' "$state")"
       if [ -z "$best" ]; then
-        echo "当前节点 $cur 连续失败 $cur_fails 次，且没有别的候选可用" >&2
+        echo "当前节点 $cur 连续失败 $cur_fails 次，且没有别的候选可用（其余候选都已连续失败 $quick_fails 次以上）" >&2
         return 1
       fi
     else
