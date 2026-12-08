@@ -70,6 +70,9 @@ let
         printf 'log_level = "%s"\n' ${lib.escapeShellArg cfg.logLevel}
         printf 'udp_relay_mode = "native"\n'
         printf 'reconnect = true\n'
+        # lazy 是上游默认值，对服务化部署是错的，见下面 healthcheckScript 的注释。
+        # eager 在启动时握手，失败就以非零码退出，systemd 会重试。
+        printf 'lazy = false\n'
         ${lib.optionalString (inst.sni != null || cfg.skipCertVerify) ''
           printf '\n[tls]\n'
         ''}
@@ -114,14 +117,19 @@ let
   instances = derivedInstances // cfg.instances;
 
   # 存活看护：客户端进程活着不等于能用。
-  # 2026-12-09 实测：一台机器重启后本服务在开机 10 秒就被拉起，第一次 QUIC 拨号
-  # 失败（网络还没就绪），之后 `reconnect = true` 并没有重新拨号 —— 进程一直活着，
-  # systemd 认为健康，而每一个 socks 请求都立刻失败（日志里只有一行无细节的
-  # `socks_in_handler: Callback`），这个状态持续了 13 小时直到手工重启。
-  # 那台上游本身是好的：同配置从临时进程跑一次就通，重启服务也立刻恢复。
   #
-  # 所以这里不看进程状态，看「经它出去能不能拿到东西」。连续 N 次失败才重启，
-  # 并且给重启加冷却 —— 上游真挂了的时候重启是无效的，别每轮都掐一次会话。
+  # 真正的病因是 lazy 模式（默认值）：它把上游连接推迟到「第一个 socks 请求」，
+  # 而那次初始化一旦失败就被记成**永久**失败，此后每个请求都立刻返回同一条缓存
+  # 下来的错误，永不重试。`reconnect = true` 管不着它 —— 重连守护只在连接建立过
+  # 一次之后才存在。2026-12-08 开机 16 秒时第一个请求撞上还没就绪的网络，实例就
+  # 这样静止了 3 小时 46 分：2595 条同样的错、每次 25ms、systemd 全程认为健康。
+  # 日志里只有一行 `socks_in_handler: Callback` —— 上层把真实原因（eyre 的
+  # source）丢掉了，所以它连「为什么失败」都不会说。
+  #
+  # 主修是配置里的 `lazy = false`：启动即握手，失败就退出，让 systemd 重试。
+  # 这里的看护是二道保险 —— 它不看进程状态，看「经它出去能不能拿到东西」，
+  # 能兜住将来任何别的「进程活着但链路死了」的形态。连续 N 次失败才重启，并且
+  # 给重启加冷却：上游真挂了的时候重启是无效的，别每轮都掐一次会话。
   healthcheckScript = pkgs.writeShellScript "tuic-client-healthcheck" ''
     set -uo pipefail
     state_dir=/var/lib/tuic-client-health
@@ -229,12 +237,11 @@ in
       enable = mkOption {
         type = types.bool;
         default = true;
-        description = ''
+    description = ''
           存活看护：定期经每个实例的本地端口打一发 204，连续失败就重启该实例。
 
-          进程活着不代表能用。实测过一次：开机时本服务比网络先起来，第一次拨号
-          失败后客户端不再重拨，进程一直活着、systemd 认为健康，而每个请求都立刻
-          失败 —— 这个状态没人收拾就一直持续下去。
+          进程活着不代表能用 —— 这是主修（`lazy = false`）之外的第二道保险，
+          覆盖任何「链路已死但进程没退出」的形态。
         '';
       };
 
@@ -307,6 +314,10 @@ in
         # /run/agenix.d/<generation>），没有 agenix.service 这个单元。
         requires = [ "run-agenix.d.mount" ];
         wantedBy = [ "multi-user.target" ];
+        # 上游暂时不可达时本服务会「起不来 → 退出 → 重试」，这是设计行为。
+        # 让 systemd 永不放弃：默认的启动频率限制（10 秒内 5 次）会把这条链路
+        # 直接判死，等于又回到「没人收拾」的状态。退避由下面的 RestartSteps 做。
+        startLimitIntervalSec = 0;
         # 密文内容变了就重启（agenix 路径稳定，unit 文本不变，不写这条不会动）。
         restartTriggers = [
           (builtins.hashFile "sha256" "${mysecrets}/${inst.serverSecret}.age")
@@ -325,6 +336,9 @@ in
           ExecStart = "${cfg.package}/bin/tuic-client --config /run/tuic-client-${name}/config-with-secret.toml";
           Restart = "always";
           RestartSec = 5;
+          # 逐次退避 5→10→20→40，封顶 60 秒：上游真挂了的时候不必每 5 秒敲一次。
+          RestartSteps = 4;
+          RestartMaxDelaySec = 60;
 
           RuntimeDirectory = "tuic-client-${name}";
           RuntimeDirectoryMode = "0750";
