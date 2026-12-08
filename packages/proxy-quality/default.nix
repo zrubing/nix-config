@@ -14,7 +14,7 @@
 #
 # 为什么不能用客户端自带健康检查：url-test / urltest 只发一个 204，跑在**已建立**
 # 的会话上，测到的是 200–300ms 的热会话；而首次连接要付握手代价。本脚本每个候选
-# 都新起一个 sing-box 实例，等于强制走一次冷启动。
+# 都用一个全新的临时实例 + 换一次 selector，等于强制走一次冷启动。
 #
 # 2026-10-28 修正一条早期结论：一度测出域名节点「冷启动 5.9s」，抓包发现进程
 # 启动到首个 UDP 包之间有 5 秒空档 —— 那段时间花在 DNS 上，而本机 DNS 走 TUN
@@ -28,10 +28,19 @@
 # 支持两种客户端方言（按配置文件自动识别）：
 #   · sib    —— sing-box，JSON，API 在 experimental.clash_api；
 #   · mihomo —— mihomo，YAML，API 在顶层 external-controller / secret。
-# 两者的「Clash API」是同一套协议，差别只在配置怎么读、候选怎么起了进程去测：
-#   · sib：每个候选新起一个 sing-box，`tools fetch` 一发；
-#   · mihomo：起一个临时 mihomo 装全部候选，用 selector 逐个切过去再打一发。
-#     切过去之后该节点没有任何复用连接，等价于冷启动，但省掉每候选一次进程启动。
+#
+# 两者的「Clash API」是同一套协议，探测路径也走同一条：起**一个**临时实例，把该
+# 组的全部候选装进去，用 selector 逐个切过去再打一发。方言只决定临时配置怎么写
+# （mihomo: mixed-port + external-controller；sib: mixed 入站 + clash_api）。
+#
+# 为什么不是「每个候选起一个进程」（sib 早期就是这么做的，2026-12-09 改掉）：
+# 那样任何失败 —— 进程起不来、配置不兼容、超时、抢不到 CPU —— 都只有 exit code 1
+# 一个语义，与「节点死了」无法区分。而 fails 是选节点的**硬门槛**，于是一次探测
+# 侧的故障会被记成整组候选全部死亡，脚本停在原地不再切换，日志里只有一句
+# 「所有候选都失败」。常驻实例把三种情况分开了：
+#   · 实例起不来   → 探测自身坏了（跳过整组，不写 fails）；
+#   · 切不到这个候选 → 该候选不可测（跳过，不写 fails）；
+#   · 切过去后请求失败 → 节点真的不通（写 fails）。
 #
 # 探测 URL 决定测的是什么：204 量的是冷启动握手，几百 KB 的文件才量吞吐。
 # 后者是这条线的分水岭 —— 实测（已退役的）日本节点 204 延迟更低（190ms vs 290ms），
@@ -126,8 +135,8 @@ writeShellApplication {
       --dry-run              只测不切
 
     说明:
-      · 每个候选测的都是全新会话（sib 起新进程、mihomo 切 selector 后首连），
-        测的是首次连接代价，不是热会话上的往返；
+      · 每个候选测的都是全新会话（临时实例里切 selector 后首连），测的是首次
+        连接代价，不是热会话上的往返；
       · 候选名单从运行中客户端的 Clash API 现读，不在 nix 里写死节点名；
       · 只驱动 selector 组；urltest/url-test 组不可写，会直接退出。
     EOF
@@ -258,71 +267,131 @@ writeShellApplication {
       sleep 2
     done
 
-    # ── 临时 mihomo 实例（mihomo 方言专用）──────────────────────────
-    # 一个组起一次：装该组的全部候选，用 selector 逐个切过去打一发。
-    # 切过去之后该节点没有任何复用连接，等价于冷启动；比每候选起一次进程快得多。
+    # ── 临时探测实例（两个方言共用一套）────────────────────────────
+    # 一个组起一次：把该组的全部候选装进一个临时客户端实例，用 selector 逐个
+    # 切过去再打一发。切过去之后该节点没有任何复用连接，等价于冷启动。
+    # 三种失败在这里被分开，见文件头的说明。
     probe_pid=""
     probe_socks=""
     probe_ctl=""
+    probe_api=""
 
-    mihomo_stop() {
+    probe_stop() {
       [ -n "$probe_pid" ] || return 0
       kill "$probe_pid" 2>/dev/null || true
       wait "$probe_pid" 2>/dev/null || true
       probe_pid=""
     }
 
-    mihomo_start() {
+    # 候选必须能单独拨出去：嵌套分组、DIRECT/REJECT/BLOCK 不是可测量的路径。
+    # 两个方言都要过这一关 —— 把「切不过去」记成「节点失败」正是要根除的那类误判。
+    is_probeable() {
+      local t="$1"
+      if [ "$client" = mihomo ]; then
+        jq -e --arg t "$t" '
+          .proxies[] | select(.name == $t)
+          | select((.type // "" | ascii_downcase) as $ty
+                   | ($ty != "direct" and $ty != "reject"))' \
+          "$tmp/live.json" >/dev/null 2>&1
+      else
+        jq -e --arg t "$t" '
+          .outbounds[] | select(.tag == $t)
+          | select((.type // "" | ascii_downcase) as $ty
+                   | ($ty != "direct" and $ty != "block"
+                      and $ty != "selector" and $ty != "urltest"))' \
+          "$config" >/dev/null 2>&1
+      fi
+    }
+
+    probe_start() {
       local members_json="$1" try=0 deadline=0
-      mkdir -p "$tmp/mihomo-dir"
-      yq -o=json '.' "$config" > "$tmp/live.json"
+      rm -rf "$tmp/probe-dir"
+      mkdir -p "$tmp/probe-dir"
       while [ "$try" -lt 3 ]; do
         try=$((try + 1))
         probe_socks=$(( 20000 + (RANDOM % 20000) ))
         probe_ctl=$(( probe_socks + 1 ))
-        jq --argjson mem "$members_json" --argjson p "$probe_socks" \
-           --argjson c "$probe_ctl" --arg dns "$dns_server" '
-          {
-            "mixed-port": $p,
-            "external-controller": ("127.0.0.1:" + ($c | tostring)),
-            "allow-lan": false,
-            "mode": "rule",
-            "ipv6": true,
-            "log-level": "error",
-            "profile": { "store-selected": false, "store-fake-ip": false },
-            "dns": {
-              "enable": true,
-              "nameserver": [ ("udp://" + $dns) ],
-              "proxy-server-nameserver": [ ("udp://" + $dns) ]
-            },
-            "proxies": [ .proxies[] | select(.name as $n | ($mem | index($n)) != null) ],
-            "proxy-groups": [
-              { "name": "PROBE", "type": "select",
-                "proxies": [ .proxies[] | select(.name as $n | ($mem | index($n)) != null) | .name ] }
-            ],
-            "rules": [ "MATCH,PROBE" ]
-          }' "$tmp/live.json" > "$tmp/mihomo.yaml"
-        chmod 0600 "$tmp/mihomo.yaml"
-        mihomo -d "$tmp/mihomo-dir" -f "$tmp/mihomo.yaml" > "$tmp/mihomo.log" 2>&1 &
+        probe_api="http://127.0.0.1:$probe_ctl"
+        if [ "$client" = mihomo ]; then
+          jq --argjson mem "$members_json" --argjson p "$probe_socks" \
+             --argjson c "$probe_ctl" --arg dns "$dns_server" '
+            {
+              "mixed-port": $p,
+              "external-controller": ("127.0.0.1:" + ($c | tostring)),
+              "allow-lan": false,
+              "mode": "rule",
+              "ipv6": true,
+              "log-level": "error",
+              "profile": { "store-selected": false, "store-fake-ip": false },
+              "dns": {
+                "enable": true,
+                "nameserver": [ ("udp://" + $dns) ],
+                "proxy-server-nameserver": [ ("udp://" + $dns) ]
+              },
+              "proxies": [ .proxies[] | select(.name as $n | ($mem | index($n)) != null) ],
+              "proxy-groups": [
+                { "name": "PROBE", "type": "select",
+                  "proxies": [ .proxies[] | select(.name as $n | ($mem | index($n)) != null) | .name ] }
+              ],
+              "rules": [ "MATCH,PROBE" ]
+            }' "$tmp/live.json" > "$tmp/probe.conf"
+          chmod 0600 "$tmp/probe.conf"
+          mihomo -d "$tmp/probe-dir" -f "$tmp/probe.conf" > "$tmp/probe.log" 2>&1 &
+        else
+          # 显式指定解析器：本机 DNS 走 TUN（fakeip），用系统解析器解析节点域名
+          # 会绕回运行中的客户端。实测这一步能给 hy2 加 5 秒（5900ms → 790ms），
+          # 于是「冷启动慢」有一大半是探测自己造成的，不是节点。
+          jq --argjson mem "$members_json" --argjson p "$probe_socks" \
+             --argjson c "$probe_ctl" --arg dns "$dns_server" '
+            {
+              log: { level: "error" },
+              dns: { servers: [ { tag: "probe-dns", type: "udp", server: $dns } ] },
+              inbounds: [
+                { type: "mixed", tag: "probe-in", listen: "127.0.0.1", listen_port: $p }
+              ],
+              outbounds: (
+                [ { type: "selector", tag: "PROBE", outbounds: $mem } ]
+                + [ .outbounds[] | select(.tag as $t | ($mem | index($t)) != null) ]
+                + [ { type: "direct", tag: "direct" } ]
+              ),
+              route: { final: "PROBE", default_domain_resolver: "probe-dns" },
+              experimental: {
+                clash_api: { external_controller: ("127.0.0.1:" + ($c | tostring)) }
+              }
+            }' "$config" > "$tmp/probe.conf"
+          chmod 0600 "$tmp/probe.conf"
+          sing-box run -D "$tmp/probe-dir" -c "$tmp/probe.conf" > "$tmp/probe.log" 2>&1 &
+        fi
         probe_pid=$!
         deadline=$(( $(date +%s) + 10 ))
         while :; do
-          if curl -fsS --max-time 1 "http://127.0.0.1:$probe_ctl/version" >/dev/null 2>&1; then
+          if curl -fsS --max-time 1 "$probe_api/version" >/dev/null 2>&1; then
             return 0
           fi
           kill -0 "$probe_pid" 2>/dev/null || break
           [ "$(date +%s)" -lt "$deadline" ] || break
           sleep 0.2
         done
-        mihomo_stop
-        echo "临时 mihomo 起不来（第 $try 次，端口 $probe_socks）" >&2
-        tail -n 3 "$tmp/mihomo.log" >&2 || true
+        probe_stop
+        echo "临时探测实例起不来（第 $try 次，端口 $probe_socks）" >&2
+        tail -n 3 "$tmp/probe.log" >&2 || true
       done
       return 1
     }
 
+    probe_select() {
+      curl -fsS -X PUT -H 'Content-Type: application/json' \
+        -d "$(jq -cn --arg n "$1" '{name:$n}')" "$probe_api/proxies/PROBE" >/dev/null 2>&1
+    }
+
     tmp="$(mktemp -d)"
-    trap 'mihomo_stop; rm -rf "$tmp"' EXIT
+    trap 'probe_stop; rm -rf "$tmp"' EXIT
+
+    # mihomo 的配置是 YAML。候选筛选（is_probeable）和临时实例都要读它的结构化
+    # 内容，转一次 JSON 共用 —— 必须在这里做，不能等 probe_start：筛选先于它。
+    if [ "$client" = mihomo ]; then
+      yq -o=json '.' "$config" > "$tmp/live.json"
+    fi
 
     # 一个组跑一遍：候选、评分、驻留都按组隔离（state 以组名为 key）。
     process_group() {
@@ -332,6 +401,8 @@ writeShellApplication {
       local tag="" skip=0 suf="" t0=0 t1=0 ok=0 ms=0 score=0 row=""
       local prev="" bypass=0 cur="" since=0 best="" best_ewma=0 cur_ewma=0 cur_fails=0
       local switch=0 reason="" probe_target="" members_json=""
+      local filtered="" round=0 sample_ok=0 s_ms=0
+      local -A best_ms=() seen_ok=()
 
       # 组名可能含非 ASCII，路径段必须百分号编码。
       enc="$(jq -rn --arg s "$group" '$s|@uri')"
@@ -378,88 +449,81 @@ writeShellApplication {
         probe_target="$url"
       fi
 
-      if [ "$client" = mihomo ]; then
-        members_json="$(jq -Rn --arg s "$members" '$s | split("\n") | map(select(length > 0))')"
-        if ! mihomo_start "$members_json"; then
-          echo "临时 mihomo 起不来，跳过组 $group" >&2
-          return 1
+      # ── 候选筛选（只做一次，别在每个采样轮里重复打日志）────────────
+      while IFS= read -r tag; do
+        [ -n "$tag" ] || continue
+        skip=0
+        for suf in ''${excludes[@]+"''${excludes[@]}"}; do
+          case "$tag" in *"$suf") skip=1 ;; esac
+        done
+        if [ "$skip" = 1 ]; then
+          echo "跳过 $tag：命中排除后缀" >&2
+          continue
         fi
+        if ! is_probeable "$tag"; then
+          # 嵌套分组 / DIRECT / REJECT / BLOCK：能选但不代表一条可测的路径。
+          echo "跳过 $tag：不是可测节点" >&2
+          continue
+        fi
+        filtered="$filtered$tag"$'\n'
+      done <<< "$members"
+
+      if [ -z "$filtered" ]; then
+        echo "组 $group 没有可测的候选（$members 全部被跳过）" >&2
+        return 0
       fi
 
-    while IFS= read -r tag; do
-      [ -n "$tag" ] || continue
-      skip=0
-      for suf in ''${excludes[@]+"''${excludes[@]}"}; do
-        case "$tag" in *"$suf") skip=1 ;; esac
-      done
-      if [ "$skip" = 1 ]; then
-        echo "跳过 $tag：命中排除后缀" >&2
-        continue
-      fi
-      if [ "$client" = mihomo ]; then
-        # 候选必须真的是一个节点：组里可能嵌着别的分组，那些没有 proxies 定义，
-        # 也切不过去 —— 直接跳过，别把「切失败」记成「节点失败」。
-        if ! jq -e --arg t "$tag" '
-             .proxies[] | select(.name == $t)
-             | select((.type // "" | ascii_downcase) as $ty | ($ty != "direct" and $ty != "reject"))' \
-             "$tmp/live.json" >/dev/null 2>&1; then
-          echo "跳过 $tag：不是可测节点（嵌套分组 / DIRECT / REJECT）" >&2
-          continue
-        fi
-        if ! curl -fsS -X PUT -H 'Content-Type: application/json' \
-             -d "$(jq -cn --arg n "$tag" '{name:$n}')" \
-             "http://127.0.0.1:$probe_ctl/proxies/PROBE" >/dev/null 2>&1; then
-          echo "跳过 $tag：临时实例里切不到它" >&2
-          continue
-        fi
-      else
-        # 每个候选独立配置：只留它自己 + direct，无 inbound、无 TUN。
-        # 拿不到该 tag 的 outbound 就跳过（可能是嵌套组或已删除的节点）。
-        if ! jq -e --arg t "$tag" '.outbounds[]|select(.tag==$t)' "$config" >/dev/null 2>&1; then
-          echo "跳过 $tag：配置里没有这个出站" >&2
-          continue
-        fi
-        # 显式指定解析器：本机的 DNS 走 TUN（fakeip），用系统解析器解析节点域名
-        # 会绕回运行中的客户端。实测这一步能给 hy2 加 5 秒（5900ms → 790ms），
-        # 于是「冷启动慢」有一大半是探测自己造成的，不是节点。
-        jq --arg t "$tag" --arg dns "$dns_server" '{
-          log: { level: "error" },
-          dns: { servers: [ { tag: "probe-dns", type: "udp", server: $dns } ] },
-          outbounds: [ (.outbounds[]|select(.tag==$t)), { type: "direct", tag: "direct" } ],
-          route: { final: "direct", default_domain_resolver: "probe-dns" }
-        }' "$config" > "$tmp/probe.json"
+      members_json="$(jq -Rn --arg s "$filtered" '$s | split("\n") | map(select(length > 0))')"
+      if ! probe_start "$members_json"; then
+        # 实例起不来是探测自身的问题，不能记成节点失败 —— 直接跳过这一组。
+        echo "临时探测实例起不来，跳过组 $group（本轮不写任何 fails）" >&2
+        return 1
       fi
 
-      # 单次采样抖动很大（同一节点实测 0.9s 与 4.3s 都出现过），
-      # 所以每个候选跑 --samples 次取最短：节点"能不能快"比"这次快不快"更能
-      # 反映可用性，偶发拥塞交给上层 EWMA 平滑。
-      ok=0
-      ms=0
-      i=0
-      while [ "$i" -lt "$samples" ]; do
-        i=$((i + 1))
-        t0="$(date +%s%N)"
-        sample_ok=0
-        if [ "$client" = mihomo ]; then
+      # ── 采样：轮转，不是「一个候选连打 N 次」──────────────────────
+      # 单次采样抖动很大（同一节点 0.9s 与 4.3s 都出现过），所以取最短：节点
+      # "能不能快"比"这次快不快"更能反映可用性，偶发拥塞交给上层 EWMA 平滑。
+      # 但必须轮转着打：连打会让第 2 次复用刚建立的隧道，取最短就等于按热会话
+      # 排序 —— 而这条线的分水岭恰恰是冷启动（实测 5.6s vs 0.2s）。轮转时每个
+      # 采样前面都刚切过别的节点，隧道是凉的。
+      round=0
+      while [ "$round" -lt "$samples" ]; do
+        round=$((round + 1))
+        while IFS= read -r tag; do
+          [ -n "$tag" ] || continue
+          if ! probe_select "$tag"; then
+            echo "跳过 $tag：临时实例里切不到它（不计入 fails）" >&2
+            continue
+          fi
+          t0="$(date +%s%N)"
+          sample_ok=0
           if timeout "$timeout_s" curl -fsS -o /dev/null --max-time "$timeout_s" \
                -x "socks5h://127.0.0.1:$probe_socks" "$probe_target" >/dev/null 2>&1; then
             sample_ok=1
           fi
-        elif timeout "$timeout_s" sing-box tools fetch -c "$tmp/probe.json" \
-             --outbound "$tag" "$probe_target" >/dev/null 2>&1; then
-          sample_ok=1
-        fi
-        t1="$(date +%s%N)"
-        s_ms=$(( (t1 - t0) / 1000000 ))
-        [ "$s_ms" -gt 0 ] || s_ms=1
-        if [ "$sample_ok" = 1 ]; then
-          ok=1
-          if [ "$ms" = 0 ] || [ "$s_ms" -lt "$ms" ]; then
-            ms="$s_ms"
+          t1="$(date +%s%N)"
+          s_ms=$(( (t1 - t0) / 1000000 ))
+          [ "$s_ms" -gt 0 ] || s_ms=1
+          if [ "$sample_ok" = 1 ]; then
+            seen_ok[$tag]=1
+            if [ -z "''${best_ms[$tag]:-}" ] || [ "$s_ms" -lt "''${best_ms[$tag]}" ]; then
+              best_ms[$tag]="$s_ms"
+            fi
           fi
-        fi
+        done <<< "$filtered"
       done
-      [ "$ok" = 1 ] || ms=0
+
+      # 临时实例只服务这一个组，测完立刻收掉，别让它继续占端口。
+      probe_stop
+
+    while IFS= read -r tag; do
+      [ -n "$tag" ] || continue
+      ok=0
+      ms=0
+      if [ -n "''${seen_ok[$tag]:-}" ]; then
+        ok=1
+        ms="''${best_ms[$tag]}"
+      fi
 
       # 分数 = 字节/秒（失败为 0）。大文件探测时它逼近吞吐，小文件时它同时惩罚
       # 冷启动：同样 64KB，热会话 0.2s 与冷启动 5.6s 差 28 倍。
@@ -469,12 +533,7 @@ writeShellApplication {
 
       jq -cn --arg t "$tag" --argjson s "$score" --argjson ms "$ms" --argjson ok "$ok" \
         '{tag:$t, score:$s, ms:$ms, ok:$ok}' >> "$results"
-    done <<< "$members"
-
-      # 临时实例只服务这一个组，测完立刻收掉，别让它继续占端口。
-      if [ "$client" = mihomo ]; then
-        mihomo_stop
-      fi
+    done <<< "$filtered"
 
       [ -f "$state" ] || echo '{}' > "$state"
 
@@ -650,6 +709,20 @@ writeShellApplication {
       [ -n "$g" ] || continue
       process_group "$g" || rc=1
     done <<< "$groups"
+
+    # ── 组本身也会退役 ────────────────────────────────────────────────
+    # 上面的修剪（TTL / 候选集）只作用于「当轮被处理的组」，而能被处理的组
+    # 只有 group 文件里那几行。一行删掉之后，state 里那一组就没有任何代码路径
+    # 会再碰到它：成员评分、current、since 原样留着，下一个人看 state.json 会
+    # 以为那个组还在服役（2026-12-09 实测：group 文件只剩一组，state 里另外
+    # 三个组整组残留，其中还带着已退役节点攒下的最高分）。
+    # group 文件是唯一事实源：不在里面就不该留在 state 里。
+    if [ -f "$state" ]; then
+      jq --arg all "$groups" '
+        ($all | split("\n") | map(select(length > 0))) as $live
+        | with_entries(select(.key as $k | $live | index($k)))
+      ' "$state" > "$state.next" && mv "$state.next" "$state"
+    fi
     exit "$rc"
   '';
 
