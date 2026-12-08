@@ -34,11 +34,18 @@ let
   # 在聊天里被直接丢掉。补丁把每条工具行按 tool_call_id 归属：同一调用内的进度更新
   # 改写那一行，多个并发调用各占一行，仍是一条可编辑气泡（drain 自带 1.5s 合流限速）。
   # 只改 gateway/run_turn_progress.py；上游升级时按 0.23.0 重新生成补丁。
+  #
+  # 第二个补丁补另一个洞：`dsh_run_prompt(wait=false)` 一返回，承载 progressToken 的
+  # 那个 tools/call 就结束了，之后没有任何请求挂着——DSH 继续干活，却没有通道把进度
+  # 送回来。gateway/dsh_watch.py 在工具返回时接手：短轮询 dsh_wait_session（它本身就是
+  # 一次带 progressToken 的调用）驱动一条可编辑气泡，会话 turn/end 时用 deliver_wake
+  # 把最终文本注入会话；完成消息本身是一次推送，不依赖模型再问一次。
   hermesBase = inputs.llm-agents.packages.${system}.hermes-agent;
   hermesPackage = hermesBase.override {
     hermes-agent-unwrapped = hermesBase.unwrapped.overrideAttrs (old: {
       postPatch = (old.postPatch or "") + ''
         patch -p1 < ${./patches/hermes-progress-lines.patch}
+        patch -p1 < ${./patches/hermes-dsh-watch.patch}
       '';
     });
   };
@@ -102,8 +109,8 @@ let
   };
 
   # config.yaml 的幂等 merge：只碰 model / custom_providers / mcp_servers.dsh /
-  # mcp_servers.dsh-search / display.platforms.telegram，其它键（channel、
-  # approvals、toolsets、…）原样保留。
+  # mcp_servers.dsh-search / dsh.background_watch / display.platforms.telegram，
+  # 其它键（channel、approvals、toolsets、…）原样保留。
   #
   # token 直接写进 config.yaml（0600）而不是 `''${DSH_MCP_TOKEN}` 引用：hermes 的
   # `${VAR}` 替换只承诺在 MCP transport 的 command/args/url/headers 上生效，而
@@ -144,6 +151,13 @@ let
         # 而不是 "new"：new 会按工具名去重，同时跑多个 dsh_* 调用时第二个会被吞掉。
         .display.platforms.telegram.tool_progress = "all" |
         .display.platforms.telegram.busy_ack_detail = true |
+        # 后台 watcher：dsh_run_prompt(wait=false) 之后由 gateway 自己轮询
+        # dsh_wait_session，进度进一条可编辑气泡，结束时 deliver_wake 推一条完成消息。
+        # poll_seconds 是每轮 wait 的上限（也是进度延迟的上限）；edit_seconds 是气泡
+        # 的编辑间隔。
+        .dsh.background_watch.enabled = true |
+        .dsh.background_watch.poll_seconds = 20 |
+        .dsh.background_watch.edit_seconds = 2 |
         .mcp_servers.["dsh-search"].command = "${searchMcp.package}/bin/dsh-search-mcp" |
         .mcp_servers.["dsh-search"].env.DEEPSEEK_RELAY_BASE_URL = "''${DEEPSEEK_RELAY_BASE_URL}" |
         .mcp_servers.["dsh-search"].env.RELAY_API_KEY = "''${RELAY_API_KEY}"
