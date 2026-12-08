@@ -594,6 +594,25 @@ in
     "k0sWritableEtc"
   ];
   environment.etc."k0s/k0s.yaml".enable = lib.mkForce false;
+
+  # pod 用的 resolv.conf：**不含 search 域**（由 --kubelet-extra-args 的 --resolv-conf 指向）。
+  #
+  # 为什么不能复用 systemd-resolved 的 uplink 文件：
+  #   本机 EasyTier magic DNS 把 `et.net` 注册成 **search domain**
+  #   （`resolvectl domain tun0 et.net`，不带 `~`，且网络事件后会重写回来）。
+  #   kubelet 默认读 /run/systemd/resolve/resolv.conf，会把该 search 复制进
+  #   本机所有 pod；而 et.net 是公网域且有通配符 A 记录（任意 *.et.net →
+  #   13.248.169.48 / 76.223.54.146），pod 里任何走搜索列表的短名字都会先命中
+  #   通配符 → 连到公网 → 超时/EOF（2026-12-08 registry push 卡死即此）。
+  #
+  # 给 pod 单独一份干净文件后，宿主机 DNS（含 EasyTier 的 magic DNS）怎么配都
+  # 与集群无关。nameserver 必须是上游递归解析器：CoreDNS 是 dnsPolicy: Default，
+  # 直接读这份文件；**不能**写 127.0.0.1，否则 CoreDNS 以自己为上游。
+  environment.etc."kubelet-resolv.conf".text = ''
+    nameserver 223.5.5.5
+    nameserver 223.6.6.6
+  '';
+
   environment.etc."k0s/containerd.d/mirrors.toml".text = ''
     # zot.zot mirror 已删（2026-08-14 zot 退役）
 
@@ -667,7 +686,7 @@ in
     #    kubenix/helm/build-local-dns.nix（文件头「三、谁用它」）与
     #    systems/x86_64-linux/acme-prod-net/manifests.nix。
     #    ⚠️ 10.119.194.33 与那边的 `buildLocalDnsServiceIP` **必须一致**。
-    extraArgs = ''--kubelet-extra-args="--cluster-dns=10.119.194.33 --node-ip=${nodeIp} --node-labels=wants-role/build=,wants-role/proxy= --register-with-taints=dedicated=zen14:NoSchedule --eviction-hard=memory.available<100Mi,nodefs.available<5%,nodefs.inodesFree<5%,imagefs.available<5% --image-gc-high-threshold=95 --image-gc-low-threshold=90 --eviction-pressure-transition-period=5m"'';
+    extraArgs = ''--kubelet-extra-args="--cluster-dns=10.119.194.33 --resolv-conf=/etc/kubelet-resolv.conf --node-ip=${nodeIp} --node-labels=wants-role/build=,wants-role/proxy= --register-with-taints=dedicated=zen14:NoSchedule --eviction-hard=memory.available<100Mi,nodefs.available<5%,nodefs.inodesFree<5%,imagefs.available<5% --image-gc-high-threshold=95 --image-gc-low-threshold=90 --eviction-pressure-transition-period=5m"'';
     spec.api.address = "0.0.0.0";
     spec.workerProfiles = [
       {
