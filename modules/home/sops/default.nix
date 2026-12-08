@@ -132,6 +132,20 @@ in
       format = "binary";
     };
 
+    # Antigravity CLI（agy）的中转：clan vars agy-relay-url / agy-relay-key。
+    # agy 读 env 进 enterprise gateway 模式（AGY_LLM_GATEWAY_*），故只渲染进
+    # default.env——dsh 宿主进程不跑 agy，不进 dsh.env。
+    # url 是网关根地址：agy 自己拼 /v1/chat/completions 与 /v1/models。
+    # 换值：clan vars set zen14 agy-relay-url/url（或 agy-relay-key/api-key）
+    sops.secrets."agy-relay/url" = {
+      sopsFile = ../../../vars/per-machine/zen14/agy-relay-url/url/secret;
+      format = "binary";
+    };
+    sops.secrets."agy-relay/api_key" = {
+      sopsFile = ../../../vars/per-machine/zen14/agy-relay-key/api-key/secret;
+      format = "binary";
+    };
+
     # DSH MCP 端点的持有者令牌（clan vars dsh-mcp-token）：dsh-mcp-btwy 在常驻
     # Harness 上发布 /mcp，外部 harness（Hermes）用 Authorization: Bearer 调用。
     # 必须固定，否则插件每次启动重新生成、外部配置失效。
@@ -399,6 +413,13 @@ in
         # "$RELAY_API_KEY" 引用（见 modules/home/llm-routes/routes.nix 的
         # apiKeyEnv），故此处必须 export，否则 pi 的 relay 模型缺 env 不可用。
         export RELAY_API_KEY="${config.sops.placeholder."relay/api_key"}"
+        # Antigravity CLI（agy）：enterprise gateway 模式，凭据是 clan vars
+        # agy-relay-url / agy-relay-key。线协议显式 openai——agy 默认 genai 走
+        # /v1beta/models/...，本仓库的 relay 是 OpenAI 兼容层，讲
+        # /v1/chat/completions 与 /v1/models；换 genai 网关时删掉这行。
+        export AGY_LLM_GATEWAY_URL="${config.sops.placeholder."agy-relay/url"}"
+        export AGY_LLM_GATEWAY_API_KEY="${config.sops.placeholder."agy-relay/api_key"}"
+        export AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai
         # GH_TOKEN 复用 github-mcp/api_token 同一份 PAT（clan/zen14.nix github-mcp-token），
         # 供 gh CLI / git 等读标准 GH_TOKEN 完成认证。单一来源，随 MCP token 一起轮换。
         export GH_TOKEN="${config.sops.placeholder."github-mcp/api_token"}"
