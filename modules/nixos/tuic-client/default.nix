@@ -112,6 +112,64 @@ let
   );
 
   instances = derivedInstances // cfg.instances;
+
+  # 存活看护：客户端进程活着不等于能用。
+  # 2026-12-09 实测：一台机器重启后本服务在开机 10 秒就被拉起，第一次 QUIC 拨号
+  # 失败（网络还没就绪），之后 `reconnect = true` 并没有重新拨号 —— 进程一直活着，
+  # systemd 认为健康，而每一个 socks 请求都立刻失败（日志里只有一行无细节的
+  # `socks_in_handler: Callback`），这个状态持续了 13 小时直到手工重启。
+  # 那台上游本身是好的：同配置从临时进程跑一次就通，重启服务也立刻恢复。
+  #
+  # 所以这里不看进程状态，看「经它出去能不能拿到东西」。连续 N 次失败才重启，
+  # 并且给重启加冷却 —— 上游真挂了的时候重启是无效的，别每轮都掐一次会话。
+  healthcheckScript = pkgs.writeShellScript "tuic-client-healthcheck" ''
+    set -uo pipefail
+    state_dir=/var/lib/tuic-client-health
+    mkdir -p "$state_dir"
+    rc=0
+
+    probe() {
+      ${pkgs.curl}/bin/curl -fsS -o /dev/null --max-time 8 \
+        -x "socks5h://$1" ${lib.escapeShellArg cfg.healthcheck.probeUrl}
+    }
+
+    check() {
+      local name="$1" listen="$2" dir="" fails=0 now=0 last=0
+      dir="$state_dir/$name"
+      mkdir -p "$dir"
+
+      if probe "$listen"; then
+        echo 0 > "$dir/fails"
+        return 0
+      fi
+
+      fails=$(( $(cat "$dir/fails" 2>/dev/null || echo 0) + 1 ))
+      echo "$fails" > "$dir/fails"
+      if [ "$fails" -lt ${toString cfg.healthcheck.failures} ]; then
+        echo "$name（$listen）探测失败 $fails/${toString cfg.healthcheck.failures}" >&2
+        return 0
+      fi
+
+      now=$(date +%s)
+      last=$(cat "$dir/last-restart" 2>/dev/null || echo 0)
+      if [ $(( now - last )) -lt ${toString cfg.healthcheck.cooldown} ]; then
+        echo "$name（$listen）仍失败，但 $(( (now - last) / 60 )) 分钟前刚重启过，跳过" >&2
+        return 0
+      fi
+
+      echo "$name（$listen）连续 $fails 次探测失败，重启 tuic-client-$name.service" >&2
+      ${config.systemd.package}/bin/systemctl restart "tuic-client-$name.service" || rc=1
+      echo 0 > "$dir/fails"
+      echo "$now" > "$dir/last-restart"
+    }
+
+    ${lib.concatStrings (
+      lib.mapAttrsToList (
+        n: i: "check ${lib.escapeShellArg n} ${lib.escapeShellArg i.listen}\n"
+      ) instances
+    )}
+    exit "$rc"
+  '';
 in
 {
   options.${namespace}.tuic-client = with lib; {
@@ -165,6 +223,48 @@ in
       type = types.attrsOf (types.submodule instanceModule);
       default = { };
       description = "TUIC 上游实例，键名进 unit 名（tuic-client-<name>）。";
+    };
+
+    healthcheck = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          存活看护：定期经每个实例的本地端口打一发 204，连续失败就重启该实例。
+
+          进程活着不代表能用。实测过一次：开机时本服务比网络先起来，第一次拨号
+          失败后客户端不再重拨，进程一直活着、systemd 认为健康，而每个请求都立刻
+          失败 —— 这个状态没人收拾就一直持续下去。
+        '';
+      };
+
+      interval = mkOption {
+        type = types.str;
+        default = "2min";
+        description = "看护间隔。";
+      };
+
+      failures = mkOption {
+        type = types.ints.positive;
+        default = 3;
+        description = "连续失败多少次才重启。按默认间隔算，一个卡死的实例最多 6 分钟被发现。";
+      };
+
+      cooldown = mkOption {
+        type = types.ints.positive;
+        default = 900;
+        description = ''
+          两次重启之间的最短间隔（秒）。上游真的挂掉时重启是无效的，冷却避免
+          每轮都掐一次会话、把 journal 刷满。探测本身仍然每轮都跑，恢复后计数
+          立刻清零。
+        '';
+      };
+
+      probeUrl = mkOption {
+        type = types.str;
+        default = "https://www.gstatic.com/generate_204";
+        description = "看护探测用的 URL，走每个实例自己的 socks 端口。";
+      };
     };
   };
 
@@ -251,6 +351,33 @@ in
       mihomo = {
         after = lib.mapAttrsToList (name: _: "tuic-client-${name}.service") instances;
         wants = lib.mapAttrsToList (name: _: "tuic-client-${name}.service") instances;
+      };
+    }
+    // lib.optionalAttrs cfg.healthcheck.enable {
+      tuic-client-healthcheck = {
+        description = "经每个实例的 socks 端口探一次活，卡死就重启";
+        after = lib.mapAttrsToList (name: _: "tuic-client-${name}.service") instances;
+        path = [
+          pkgs.curl
+          pkgs.coreutils
+        ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${healthcheckScript}";
+          StateDirectory = "tuic-client-health";
+          StateDirectoryMode = "0700";
+        };
+      };
+    };
+
+    systemd.timers.tuic-client-healthcheck = lib.mkIf cfg.healthcheck.enable {
+      description = "定时探活各实例的 socks 端口";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "3min";
+        OnUnitActiveSec = cfg.healthcheck.interval;
+        AccuracySec = "30s";
+        Unit = "tuic-client-healthcheck.service";
       };
     };
   };
