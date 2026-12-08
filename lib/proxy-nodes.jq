@@ -102,7 +102,18 @@ def miho_proxy:
       + (if .sni != null then { sni: .sni } else {} end)
   elif .kind == "socks" then
     require("port")
-    | { name: .name, type: "socks5", server: "127.0.0.1", port: .port }
+    # udp 必须显式写 true。mihomo 的 Socks5Option.UDP 默认 false，而
+    # `match()` 对 `NetWork == UDP && !adapter.SupportUDP()` 的处理是
+    # `continue` —— 跳过这一条规则继续找下一条，最后一张牌也跳过时
+    # 落到 `return proxies["DIRECT"], nil, nil`，日志只留一行
+    # `[UDP] ... doesn't match any rule using DIRECT`。
+    # 后果不是「UDP 报错」，而是「UDP 静默绕过全部分流规则直连」：当前主链路
+    # 是 socks5 中继时，浏览器的 HTTP/3 一条都不经代理（2026-12-08 实测）。
+    #
+    # 已验证本机三个 socks 上游都能吃 UDP ASSOCIATE：tuic-client（12194）、
+    # xray-client xhttp（1086）、xray-client v6 腿（1088），1500 字节双向通透。
+    # 只对 mihomo 方言需要这一行；sib 的 socks 出站默认就支持 UDP。
+    | { name: .name, type: "socks5", server: "127.0.0.1", port: .port, udp: true }
   elif .kind == "vless-reality" then
     require("port") | require("uuid") | require("publicKey") | require("sni")
     | {
