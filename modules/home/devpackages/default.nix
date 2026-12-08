@@ -247,6 +247,10 @@ in
           # 默认 channel，写成 pkgs.unstable.* 会让 pin 失效（拿到 nixpkgs-unstable
           # 自带的旧版），升级 jdtls 时改 overlay 后确认这里的 channel 没被改回去。
           pkgs.jdt-language-server
+          # java-analyzer：Rust 实现的 Java language server，不跑 JVM。
+          # 和 jdtls 都装着，java 实际用哪个由 ~/.doom.d/my-java-analyzer.el 的
+          # my-java-lsp 决定，回滚只改那一个变量。
+          pkgs.${namespace}.java-analyzer
           intelephense
           zls
           lua-language-server
