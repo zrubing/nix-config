@@ -1,0 +1,264 @@
+diff -ruN a/lib/dsh-capabilities.js b/lib/dsh-capabilities.js
+--- a/lib/dsh-capabilities.js	2026-12-08 14:24:03.856383819 +0800
++++ b/lib/dsh-capabilities.js	2026-12-08 14:24:03.858926607 +0800
+@@ -135,6 +135,87 @@
+   return Math.min(max, Math.max(min, Math.trunc(parsed)))
+ }
+ 
++/** Minimum gap between two progress notifications on one call; the spec asks both ends to rate limit. */
++const PROGRESS_MIN_INTERVAL_MS = 1000
++
++/** Tool-argument keys worth showing in one progress line, most useful first. */
++const PROGRESS_ARG_KEYS = ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'description', 'goal']
++
++/** Characters one progress line may spend on a tool's argument. */
++const PROGRESS_HINT_CHARS = 80
++
++/**
++ * One human-readable line for a session event, or `undefined` when the event
++ * carries nothing a person watching the chat would want to read.
++ *
++ * A tool call is the only action signal in the log: assistant text is the answer
++ * itself (the waiter returns it), a tool result repeats the call that produced
++ * it, and turn boundaries are visible from that same call returning.
++ *
++ * @param event - one `session/event` payload.
++ */
++export function progressMessageOf(event) {
++  if (!event || typeof event !== 'object' || event.type !== 'tool/call') return undefined
++  const name = typeof event.data?.name === 'string' && event.data.name ? event.data.name : 'tool'
++  const hint = progressArgsHint(event.data?.arguments)
++  return hint ? `${name}: ${hint}` : name
++}
++
++/** The shortest useful argument of one tool call: a command, a path, a query. */
++function progressArgsHint(raw) {
++  if (typeof raw !== 'string' || !raw.trim()) return ''
++  let args
++  try {
++    args = JSON.parse(raw)
++  } catch {
++    return ''
++  }
++  if (!args || typeof args !== 'object' || Array.isArray(args)) return ''
++  for (const key of PROGRESS_ARG_KEYS) {
++    const value = args[key]
++    if (typeof value !== 'string' || !value.trim()) continue
++    const oneLine = value.replace(/\s+/g, ' ').trim()
++    return oneLine.length > PROGRESS_HINT_CHARS
++      ? `${oneLine.slice(0, PROGRESS_HINT_CHARS - 1)}…`
++      : oneLine
++  }
++  return ''
++}
++
++/**
++ * A reporter that turns the events a waiting tool already consumes into
++ * `notifications/progress` updates.
++ *
++ * `progress` is the durable event sequence, so it only ever grows (the spec
++ * requires that); `message` is one short line. Updates are throttled per call so
++ * a busy tool cannot flood the stream. Returns `undefined` when the call carried
++ * no progress token — which is every call that did not ask for one.
++ *
++ * @param context - the transport context handed to the tool; `notify` is present
++ *   only when the request carried a progress token.
++ */
++export function createProgressReporter(context) {
++  const notify = typeof context?.notify === 'function' ? context.notify : undefined
++  if (!notify) return undefined
++  let lastSentAt = 0
++  let lastSeq = -Infinity
++  return (event) => {
++    const seq = Number(event?.seq)
++    if (!Number.isFinite(seq) || seq <= lastSeq) return
++    const message = progressMessageOf(event)
++    if (!message) return
++    const now = Date.now()
++    if (now - lastSentAt < PROGRESS_MIN_INTERVAL_MS) return
++    lastSentAt = now
++    lastSeq = seq
++    try {
++      notify({ progress: seq, message })
++    } catch {
++      // One lost progress line must never fail the wait it reports on.
++    }
++  }
++}
++
+ /**
+  * Build the MCP capability set backed by a live Harness context.
+  *
+@@ -943,6 +1024,7 @@
+       // then follows the deployment's own busy-Enter setting.
+       mode,
+       authority,
++      onEvent,
+     } = request
+     /**
+      * The preset this turn applies, after the internal-caller ceiling.
+@@ -1103,7 +1185,7 @@
+       : undefined
+     let outcome
+     try {
+-      outcome = await followToTurnEnd(sessionId, { beforeSeq, signal: combined, skipTurnEndThrough })
++      outcome = await followToTurnEnd(sessionId, { beforeSeq, signal: combined, skipTurnEndThrough, onEvent })
+     } finally {
+       release()
+     }
+@@ -1144,9 +1226,10 @@
+    * Returns the assistant text produced after `beforeSeq`, the Host's end reason,
+    * and whether the wait was interrupted (its ceiling was reached, or the caller
+    * vanished). It never cancels the session: callers decide what an interruption
+-   * means.
++   * means. `onEvent` sees every event this wait consumes (skipped turns excluded),
++   * which is what turns a wait into progress notifications.
+    */
+-  async function followToTurnEnd(sessionId, { beforeSeq, signal, skipTurnEndThrough }) {
++  async function followToTurnEnd(sessionId, { beforeSeq, signal, skipTurnEndThrough, onEvent }) {
+     const controller = requireService(ctx, 'sessionController')
+     const texts = []
+     let endReason
+@@ -1164,6 +1247,7 @@
+       } else if (event.type === 'turn/end') {
+         endReason = event.data?.reason?.kind ?? 'completed'
+       }
++      if (typeof onEvent === 'function') onEvent(event)
+     }
+     try {
+       const stream = controller.follow(
+@@ -1218,7 +1302,7 @@
+    * only ends the wait (`status: "timedOut"`, turn still running), so a caller can
+    * wait again instead of polling the transcript.
+    */
+-  async function waitForTurn(sessionId, { timeoutMs = turnTimeoutMs, limit = 0, signal } = {}) {
++  async function waitForTurn(sessionId, { timeoutMs = turnTimeoutMs, limit = 0, signal, onEvent } = {}) {
+     const startedAt = Date.now()
+     /** Transcript tail, only when the caller asked for one. */
+     const tail = async () => {
+@@ -1261,7 +1345,7 @@
+     const beforeSeq = await currentSeq(sessionId)
+     const timeoutSignal = AbortSignal.timeout(Math.max(1000, timeoutMs))
+     const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+-    const { text, endReason, interrupted } = await followToTurnEnd(sessionId, { beforeSeq, signal: combined })
++    const { text, endReason, interrupted } = await followToTurnEnd(sessionId, { beforeSeq, signal: combined, onEvent })
+     const waitedMs = Date.now() - startedAt
+     if (interrupted) {
+       const timedOut = timeoutSignal.aborted && !signal?.aborted
+@@ -1519,6 +1603,7 @@
+         timeoutMs: numberArg(args.timeoutMs, turnTimeoutMs, { min: 1000, max: 24 * 60 * 60 * 1000 }),
+         signal: context?.signal,
+         authority: context?.authority,
++        onEvent: createProgressReporter(context),
+       })
+       // Attribution is recorded only after the Host admitted the prompt, so a
+       // rejected call never claims a session it did not create.
+@@ -1547,6 +1632,7 @@
+         timeoutMs: numberArg(args.timeoutMs, turnTimeoutMs, { min: 1000, max: 24 * 60 * 60 * 1000 }),
+         signal: context?.signal,
+         authority: context?.authority,
++        onEvent: createProgressReporter(context),
+       })
+       // A session with no recorded owner — one the GUI or an older build made —
+       // is adopted by the first caller that drives it.
+@@ -2162,6 +2248,7 @@
+         timeoutMs: numberArg(args.timeoutMs, turnTimeoutMs, { min: 1000, max: 24 * 60 * 60 * 1000 }),
+         limit: numberArg(args.limit, 0, { min: 0, max: 5000 }),
+         signal: context?.signal,
++        onEvent: createProgressReporter(context),
+       })
+       const owner = ownerSummary(sessionId)
+       const payload = { ...waited, ...(owner ? { owner, mine: owner.id === context?.caller?.id } : {}) }
+diff -ruN a/lib/http-route.js b/lib/http-route.js
+--- a/lib/http-route.js	2026-12-08 14:24:03.856532257 +0800
++++ b/lib/http-route.js	2026-12-08 14:24:03.859516070 +0800
+@@ -24,6 +24,13 @@
+  * JSON body byte for byte, and a client that only sent `Accept:
+  * application/json` never sees a stream at all.
+  *
++ * The same stream carries progress. A `tools/call` whose `_meta.progressToken`
++ * is set opts into `notifications/progress` (the spec's rule: no token, no
++ * notifications), and a JSON body has no room for one — so such a call opens
++ * the stream before any work starts, and the tool writes updates through the
++ * `notify` callback the route hands it. The token is the client's opt-in; a
++ * caller that sends none sees exactly the old behaviour.
++ *
+  * @module dsh-mcp-server/http-route
+  */
+ 
+@@ -79,10 +86,17 @@
+   return String(req.headers.accept ?? '').toLowerCase().includes('text/event-stream')
+ }
+ 
+-/** Close a streaming reply with the JSON-RPC response as its one `message` event. */
+-function sendStreamMessage(res, payload) {
++/** Write one JSON-RPC message as an SSE `message` event, keeping the reply open. */
++function writeStreamEvent(res, payload) {
++  if (res.writableEnded || res.destroyed) return false
+   // JSON.stringify never emits a raw newline, so one `data:` line is the whole event.
+   res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`)
++  return true
++}
++
++/** Close a streaming reply with the JSON-RPC response as its one `message` event. */
++function sendStreamMessage(res, payload) {
++  writeStreamEvent(res, payload)
+   res.end()
+ }
+ 
+@@ -194,6 +208,12 @@
+       }
+     }
+ 
++    // The spec's opt-in for `notifications/progress`: only a `tools/call` that
++    // carries a token may receive them, and only a client that accepts an event
++    // stream can read them.
++    const progressToken = parsed.method === 'tools/call' ? parsed?.params?._meta?.progressToken : undefined
++    const wantsProgress = progressToken !== undefined && progressToken !== null && acceptsEventStream(req)
++
+     const context = { signal: controller.signal, peer: decision.peer, path, ...(caller === undefined ? {} : { caller }) }
+     const isNotification = parsed.id === undefined || parsed.id === null
+     if (isNotification) {
+@@ -242,6 +262,21 @@
+     const slowTimer = acceptsEventStream(req) ? setTimeout(openStream, streamAfterMs) : undefined
+     slowTimer?.unref?.()
+ 
++    if (wantsProgress) {
++      // A token means the caller wants updates, and a JSON body cannot carry one:
++      // open the stream now instead of waiting out `streamAfterMs`. `openStream`
++      // is idempotent, so the slow timer above stays harmless.
++      openStream()
++      context.progressToken = progressToken
++      context.notify = (update) => {
++        if (!streaming) return false
++        const params = { progressToken, progress: update.progress }
++        if (typeof update.total === 'number') params.total = update.total
++        if (typeof update.message === 'string' && update.message) params.message = update.message
++        return writeStreamEvent(res, { jsonrpc: '2.0', method: 'notifications/progress', params })
++      }
++    }
++
+     let response
+     try {
+       response = await gateway.handle(parsed, context)
+diff -ruN a/lib/protocol.js b/lib/protocol.js
+--- a/lib/protocol.js	2026-12-08 14:24:03.856557935 +0800
++++ b/lib/protocol.js	2026-12-08 14:24:03.859542891 +0800
+@@ -237,9 +237,16 @@
+     if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+       throw new McpError(ERROR_CODES.invalidParams, 'tools/call "arguments" must be an object.')
+     }
++    // `_meta.progressToken` is the spec's opt-in for progress notifications. The
++    // transport owns the stream; the tool only needs to know the token is there
++    // (the route's `notify` callback decides whether a token was sent at all).
++    const progressToken = params?._meta?.progressToken
++    const toolContext = progressToken === undefined || progressToken === null
++      ? context
++      : { ...(context ?? {}), progressToken }
+     let outcome
+     try {
+-      outcome = await this.callTool(name, args, context)
++      outcome = await this.callTool(name, args, toolContext)
+     } catch (error) {
+       if (error instanceof McpError && error.code === ERROR_CODES.methodNotFound) throw error
+       // An unknown tool name is a malformed request, not a transport failure.

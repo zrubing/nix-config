@@ -29,7 +29,19 @@
 let
   cfg = config.${namespace}.modules.hermes;
   system = pkgs.stdenv.hostPlatform.system;
-  hermesPackage = inputs.llm-agents.packages.${system}.hermes-agent;
+
+  # 上游 gateway 的进度气泡只渲染 tool.started；MCP 的 tool.progress（长调用内部进度）
+  # 在聊天里被直接丢掉。补丁把每条工具行按 tool_call_id 归属：同一调用内的进度更新
+  # 改写那一行，多个并发调用各占一行，仍是一条可编辑气泡（drain 自带 1.5s 合流限速）。
+  # 只改 gateway/run_turn_progress.py；上游升级时按 0.23.0 重新生成补丁。
+  hermesBase = inputs.llm-agents.packages.${system}.hermes-agent;
+  hermesPackage = hermesBase.override {
+    hermes-agent-unwrapped = hermesBase.unwrapped.overrideAttrs (old: {
+      postPatch = (old.postPatch or "") + ''
+        patch -p1 < ${./patches/hermes-progress-lines.patch}
+      '';
+    });
+  };
 
   # 模型清单的单一事实源：与 dsh 的 llm-pi-ai、pi 的 models.json 同一个
   # modules/home/llm-routes/routes.nix（同一个 relay 端点、同一把 RELAY_API_KEY）。
@@ -90,7 +102,8 @@ let
   };
 
   # config.yaml 的幂等 merge：只碰 model / custom_providers / mcp_servers.dsh /
-  # mcp_servers.dsh-search，其它键（channel、approvals、toolsets、…）原样保留。
+  # mcp_servers.dsh-search / display.platforms.telegram，其它键（channel、
+  # approvals、toolsets、…）原样保留。
   #
   # token 直接写进 config.yaml（0600）而不是 `''${DSH_MCP_TOKEN}` 引用：hermes 的
   # `${VAR}` 替换只承诺在 MCP transport 的 command/args/url/headers 上生效，而
@@ -123,6 +136,14 @@ let
         .custom_providers = (load("${providersFile}") | map(.base_url = strenv(DEEPSEEK_RELAY_BASE_URL))) |
         .mcp_servers.dsh.url = "http://127.0.0.1:3080/mcp" |
         .mcp_servers.dsh.headers.Authorization = ("Bearer " + strenv(DSH_MCP_TOKEN)) |
+        # DSH 端点本身愿意等 1800s（dsh_run_prompt 的默认 timeoutMs）；hermes 的
+        # MCP 工具超时默认只有 300s，不改这里会先报 "MCP call timed out"。
+        .mcp_servers.dsh.timeout = 1800 |
+        # Telegram 适配器默认 tool_progress=off、busy_ack_detail=false（插件自己的
+        # display_overrides，见 hermes-agent 的 telegram adapter）。打开后用 "all"
+        # 而不是 "new"：new 会按工具名去重，同时跑多个 dsh_* 调用时第二个会被吞掉。
+        .display.platforms.telegram.tool_progress = "all" |
+        .display.platforms.telegram.busy_ack_detail = true |
         .mcp_servers.["dsh-search"].command = "${searchMcp.package}/bin/dsh-search-mcp" |
         .mcp_servers.["dsh-search"].env.DEEPSEEK_RELAY_BASE_URL = "''${DEEPSEEK_RELAY_BASE_URL}" |
         .mcp_servers.["dsh-search"].env.RELAY_API_KEY = "''${RELAY_API_KEY}"

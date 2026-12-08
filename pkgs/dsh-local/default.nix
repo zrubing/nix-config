@@ -538,16 +538,30 @@ const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
   #
   # 版本跟 npm 走：上游 README 声明按「服务契约」兼容（不 import DSH 包），
   # 0.2.3-alpha.2 上实测 26 工具 + run/continue/list 可用。
+  mcpBtwyVersion = "1.2.4";
   mcpBtwySrc = npmSrc {
     name = "dsh-mcp-btwy";
-    version = "1.2.4";
+    version = mcpBtwyVersion;
     hash = "sha256-c8xfeMg1fN0U9YcDHoMXcN1uIQVUx+xVxylwnzxqjSM=";
   };
 
+  # 端点侧补丁，不是模型工具：`tools/call` 带 `_meta.progressToken` 时立即开 SSE，
+  # 并把等待中的会话事件（`tool/call`）映射成 `notifications/progress`。
+  # progress 用事件 seq（单调递增），message 是「工具名: 命令/路径」一行；限速 1 条/秒。
+  # 不带 token、或不接受事件流的客户端，行为与上游完全一致（仍是一问一答）。
+  # 只改 lib/ 三个文件；npm 版本升级时先 rebase 这份补丁（从 ${mcpBtwyVersion} 生成）。
+  mcpBtwyPatchedSrc = upstreamPkgs.runCommand "npm-dsh-mcp-btwy-${mcpBtwyVersion}-progress" {
+    nativeBuildInputs = [ upstreamPkgs.patch ];
+  } ''
+    cp -r ${mcpBtwySrc} $out
+    chmod -R u+w $out
+    patch -p1 -d $out < ${./patches/dsh-mcp-btwy-progress.patch}
+  '';
+
   mcpBtwy = mkBundle {
     name = "dsh-mcp-btwy";
-    version = "1.2.4";
-    src = mcpBtwySrc;
+    version = mcpBtwyVersion;
+    src = mcpBtwyPatchedSrc;
     # 上游包自带同一份 patch；mkBundle 用这里的内容覆盖，所以必须逐字对齐
     # （两行：端点 + 任务启动进度同步）。
     patch = patchText "dsh-mcp-btwy" ''
@@ -1308,6 +1322,8 @@ in
     fenceOnlyAuth
     # CLI 消费者要拿它的 lib/cli.js：这条依赖不走 hostBundles 的装配，直接引用包路径。
     autosync
+    # npm 包补丁后的源：`nix build` 可以直接验证补丁与语法，不必装配整个 bundle。
+    mcpBtwyPatchedSrc
     ;
 
   # 三条 profile 共用的 host 插件（与前端形态无关）。
