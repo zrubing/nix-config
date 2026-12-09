@@ -36,8 +36,8 @@ writeShellApplication {
     用法:
       mihomo-render --base <yaml> --extra <yaml> --nodes-raw <json> \
                     --nodes-jq <jq> --tokens <json> --addresses <json> \
-                    [--drop-suffix <suffix>] [--dump-addresses <json>] \
-                    --out <yaml>
+                    [--drop-suffix <suffix>] [--drop-name <名[,名...]>] \
+                    [--dump-addresses <json>] --out <yaml>
 
     必需参数:
       --base       加密的 base 配置（mihomo 方言 YAML）
@@ -48,6 +48,9 @@ writeShellApplication {
       --addresses  net-policy 的敏感地址表 JSON（token 展开来源）
       --drop-suffix 后缀：proxies 名字以它结尾就从 proxies 与 proxy-groups
                     成员里删掉（本机没有 v6 时传 -v6；默认不删）
+      --drop-name   精确名字（逗号分隔）：把这些节点从 proxies 与 proxy-groups
+                    成员里删掉（本机有 v6 时用它剔除同节点的 v4 腿）。
+                    名字必须命中至少一个节点，否则报错 —— 节点改名后不许静默失效。
       --dump-addresses 把合并后的地址表（节点 server/server6 已并入）写到这个
                     路径；net-policy 的 v6 白名单与 token 展开都读这一份，
                     不再各自重算（默认不写）
@@ -58,7 +61,7 @@ writeShellApplication {
     EOF
     }
 
-    base="" extra="" nodes_raw="" nodes_jq="" tokens="" addresses="" out="" drop_suffix="" dump_addresses=""
+    base="" extra="" nodes_raw="" nodes_jq="" tokens="" addresses="" out="" drop_suffix="" drop_name="" dump_addresses=""
 
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -69,6 +72,7 @@ writeShellApplication {
         --tokens)    tokens="$2"; shift 2 ;;
         --addresses) addresses="$2"; shift 2 ;;
         --drop-suffix) drop_suffix="$2"; shift 2 ;;
+        --drop-name) drop_name="$2"; shift 2 ;;
         --dump-addresses) dump_addresses="$2"; shift 2 ;;
         --out)       out="$2"; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
@@ -186,18 +190,35 @@ writeShellApplication {
     ' "$workdir/out.dns.json" > "$workdir/out.dns.patched.json"
     yq -P "$workdir/out.dns.patched.json" > "$workdir/out.yaml"
 
-    # 按后缀剔除节点（本机没有可用 v6 时用）。
+    # 剔除节点：--drop-suffix 按后缀（本机没有可用 v6 时用），--drop-name 按
+    # 精确名（本机有 v6 时剔除同节点的 v4 腿）。两者都从 proxies 与组成员里删，
+    # 属于「本机这一刻不该出现的出站」，而不是只改某一个组 —— 否则 include-all
+    # 的其它组（全部节点/自动选择）仍会把那条腿当候选，等于没修。
+    #
     # 用 jq 而不是 yq：这份 yq 构建不支持 if/then（仓库里另有注释记过同一坑），
     # 而 include-all 组没有 proxies 字段，必须能「有就过滤、没有就原样保留」。
     # 先转 JSON 再转回 YAML，语义不变；注释与锚点在这份生成物里本来就没有。
-    if [ -n "$drop_suffix" ]; then
+    #
+    # --drop-name 命中不到任何节点时直接报错：节点改名/退役后，这条剔除会静默
+    # 变成 no-op，而症状正是它当初要修的那类「默认出口悄悄退回到坏腿」。
+    if [ -n "$drop_suffix" ] || [ -n "$drop_name" ]; then
       yq -o=json "$workdir/out.yaml" > "$workdir/out.json"
-      jq --arg sfx "$drop_suffix" '
-        def drop: map(select(endswith($sfx) | not));
-        .proxies = ((.proxies // []) | map(select((.name // "") | endswith($sfx) | not)))
+      jq --arg sfx "$drop_suffix" --arg names "$drop_name" '
+        def hit($n; $wanted; $sfx):
+          (($sfx | length) > 0 and ($n | endswith($sfx)))
+          or (($wanted | index($n)) != null);
+
+        ($names | split(",") | map(select(length > 0))) as $wanted
+        | ([.proxies[]?.name] + [."proxy-groups"[]? | .proxies[]?]) as $present
+        | [$wanted[] | select(. as $w | ($present | index($w)) == null)] as $missing
+        | if ($missing | length) > 0
+          then "--drop-name 没命中任何节点：\($missing | join(", "))（节点改名或退役了？）" | halt_error(1)
+          else . end
+        | .proxies = ((.proxies // [])
+            | map((.name // "") as $n | select(hit($n; $wanted; $sfx) | not)))
         | ."proxy-groups" = ((."proxy-groups" // []) | map(
             if has("proxies") then
-              .proxies = (.proxies | drop)
+              .proxies = (.proxies | map(. as $n | select(hit($n; $wanted; $sfx) | not)))
               | if (.proxies | length) == 0 then .proxies = ["DIRECT"] else . end
             else . end))
       ' "$workdir/out.json" > "$workdir/out.filtered.json"

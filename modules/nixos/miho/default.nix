@@ -218,7 +218,7 @@ in
         # ── v6 可用性探测 ─────────────────────────────────────────────
         # 目标取节点清单里所有 v6 字面量（server6 与本身就是 v6 的 server）。
         # socks 节点是 127.0.0.1，不会命中 test(":")。
-        drop_suffix=()
+        drop_args=()
         ${lib.optionalString proxyV6.enable ''
           install -d -m 0700 ${proxyV6.stateDir}
           jq -r '.nodes[] | ((.server6 // empty), (.server // empty)) | select(test(":"))' \
@@ -226,7 +226,16 @@ in
           v6="$(${proxyV6.checkScript})"
           printf '%s\n' "$v6" > ${proxyV6.availablePath}
           if [ "$v6" = 0 ]; then
-            drop_suffix=(--drop-suffix '-v6')
+            drop_args=(--drop-suffix '-v6')
+          else
+            # 有 v6 时把 v4 那条 tuic 腿从本机出站里去掉：2026-12-09 18:03:58
+            # 本机 v4 到美国节点的路径失联约 4 分钟（同一台服务器的 v6 腿全程
+            # 正常、服务端进程未重启），这 4 分钟里「美国」url-test 组仍把 6 次
+            # 拨号全交给 v4 的 美-1-tuic，17 秒的重试预算用尽 → turn error。
+            # 两族同时在场时选谁由测速决定；测速没能及时摘掉死腿，就把 v4 腿
+            # 直接移出候选集合，选族权交回 proxyV6 的可用性翻转（v6 没了会重新
+            # 渲染，恢复 v4 腿并剔除 -v6）。
+            drop_args=(--drop-name '美-1-tuic')
           fi
         ''}
 
@@ -244,7 +253,7 @@ in
           --tokens ${netPolicyTokensJson} \
           --addresses ${netPolicy.addressTokenFile} \
           --dump-addresses ${netPolicy.directCidrsArtifact} \
-          "''${drop_suffix[@]}" \
+          "''${drop_args[@]}" \
           --out /run/mihomo/config.merged.yaml
         # 中间文件里有节点地址明文，用完即删（最终配置在 /run/mihomo/config-with-secret.yaml）。
         rm -f /run/mihomo/nodes.json

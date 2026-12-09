@@ -160,7 +160,9 @@ def miho_proxy:
   end;
 
 .nodes as $raw
-| ($raw | map(expand_v6) | add) as $nodes
+# add 在空清单上返回 null（不是 []）：节点清单被清空时不要让下游用 [] 迭代
+# 一个 null，报出来的错会指向「Cannot iterate over null」，与真实原因无关。
+| ($raw | map(expand_v6) | add // []) as $nodes
 | ($nodes | map(sib_outbound)) as $sib
 | ($sib | map(.tag)) as $sibTags
 | {

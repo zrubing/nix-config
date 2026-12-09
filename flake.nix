@@ -410,6 +410,58 @@
         dsh-pi-process = dshLocalForTests.piProcessTest;
         dsh-web-search-route = dshLocalForTests.webSearchRouteTest;
         dsh-search-mcp = dshSearchMcp.test;
+
+        # mihomo-render 的剔除语义：--drop-suffix / --drop-name 都要从 proxies 与
+        # 组成员里删；--drop-name 没命中时必须报错（节点改名后不许静默失效，
+        # 否则「默认出口退回坏腿」会重演 2026-12-09 那次）。
+        mihomo-render-drop =
+          let
+            p = import inputs.nixpkgs { system = "x86_64-linux"; };
+          in
+          p.runCommand "mihomo-render-drop-check" { nativeBuildInputs = [ p.jq p.yq-go ]; } ''
+            set -euo pipefail
+            d=$(mktemp -d)
+            trap 'rm -rf "$d"' EXIT
+
+            cat > "$d/base.yaml" <<'YAML'
+            proxies:
+              - { name: a }
+              - { name: a-v6 }
+            proxy-groups:
+              - { name: G, type: url-test, include-all: true }
+              - { name: S, type: select, proxies: [a, a-v6] }
+            tun: {}
+            dns: {}
+            YAML
+
+            printf 'rules: []\n' > "$d/extra.yaml"
+            printf '{"nodes": []}\n' > "$d/nodes.json"
+            printf '{"dnsDirect":[],"tunnelExclude":[],"realAddressGeosites":[],"fakeip6":null,"forcedProxy":null}\n' > "$d/tokens.json"
+            printf '{}\n' > "$d/addresses.json"
+
+            render() {
+              ${self.packages.x86_64-linux.mihomo-render}/bin/mihomo-render \
+                --base "$d/base.yaml" --extra "$d/extra.yaml" \
+                --nodes-raw "$d/nodes.json" --nodes-jq ${./lib/proxy-nodes.jq} \
+                --tokens "$d/tokens.json" --addresses "$d/addresses.json" "$@"
+            }
+
+            render --drop-name a --out "$d/out.yaml"
+            test "$(yq -r '.proxies | map(.name) | join(",")' "$d/out.yaml")" = "a-v6"
+            test "$(yq -r '."proxy-groups"[] | select(.name == "S") | .proxies | join(",")' "$d/out.yaml")" = "a-v6"
+
+            if render --drop-name nope --out "$d/bad.yaml" 2>"$d/err"; then
+              echo '--drop-name 未命中时必须失败' >&2
+              exit 1
+            fi
+            grep -q '没命中' "$d/err"
+
+            render --drop-suffix '-v6' --out "$d/out2.yaml"
+            test "$(yq -r '.proxies | map(.name) | join(",")' "$d/out2.yaml")" = "a"
+            test "$(yq -r '."proxy-groups"[] | select(.name == "S") | .proxies | join(",")' "$d/out2.yaml")" = "a"
+
+            touch "$out"
+          '';
       };
 
       # 官方形态通用入口：nix run .#clan -- secrets|vars|...
