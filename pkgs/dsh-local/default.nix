@@ -550,12 +550,24 @@ const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
   # progress 用事件 seq（单调递增），message 是「工具名: 命令/路径」一行；限速 1 条/秒。
   # 不带 token、或不接受事件流的客户端，行为与上游完全一致（仍是一问一答）。
   # 只改 lib/ 三个文件；npm 版本升级时先 rebase 这份补丁（从 ${mcpBtwyVersion} 生成）。
-  mcpBtwyPatchedSrc = upstreamPkgs.runCommand "npm-dsh-mcp-btwy-${mcpBtwyVersion}-progress" {
+  #
+  # 第二个补丁加 `dsh_continue_session(mode: "interrupt")`。上游只有 queue（排到当前
+  # 回合之后）和 steer（在下一步插入）；「先停掉正在跑的回合，再跑这条」没有对应
+  # 参数，外部 harness 只能先 dsh_cancel_session 再 continue，两次调用之间既不能保证
+  # 顺序，也拿不到被打断那个回合的边界。2026-12-09 实测：Hermes 对正在跑的会话
+  # 发 continue，prompt 排进收件箱，调用阻塞 1800s 后超时，用户的消息 30 分钟没被处理。
+  #
+  # 补丁把 interrupt 做成 MCP 侧的原子操作：cancel（DSH 自己的 cancel 保留收件箱）→
+  # 以 queue 投递（Agent 在被 abort 的回合上会 latch wake，收敛后开新回合）→ 等待时
+  # 跳过被停那个回合的编号。跨回合语义留在端点，不散进每个调用方的提示词。
+  # 与第一个补丁分开成文件：上游升版时各自 rebase，互不拖累。
+  mcpBtwyPatchedSrc = upstreamPkgs.runCommand "npm-dsh-mcp-btwy-${mcpBtwyVersion}-progress-interrupt" {
     nativeBuildInputs = [ upstreamPkgs.patch ];
   } ''
     cp -r ${mcpBtwySrc} $out
     chmod -R u+w $out
     patch -p1 -d $out < ${./patches/dsh-mcp-btwy-progress.patch}
+    patch -p1 -d $out < ${./patches/dsh-mcp-btwy-interrupt.patch}
   '';
 
   mcpBtwy = mkBundle {
