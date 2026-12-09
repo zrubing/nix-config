@@ -228,14 +228,33 @@ in
           if [ "$v6" = 0 ]; then
             drop_args=(--drop-suffix '-v6')
           else
-            # 有 v6 时把 v4 那条 tuic 腿从本机出站里去掉：2026-12-09 18:03:58
-            # 本机 v4 到美国节点的路径失联约 4 分钟（同一台服务器的 v6 腿全程
-            # 正常、服务端进程未重启），这 4 分钟里「美国」url-test 组仍把 6 次
-            # 拨号全交给 v4 的 美-1-tuic，17 秒的重试预算用尽 → turn error。
-            # 两族同时在场时选谁由测速决定；测速没能及时摘掉死腿，就把 v4 腿
-            # 直接移出候选集合，选族权交回 proxyV6 的可用性翻转（v6 没了会重新
-            # 渲染，恢复 v4 腿并剔除 -v6）。
-            drop_args=(--drop-name '美-1-tuic')
+            # 有 v6 时剔除「本机 provider 提供的 v4 socks 上游」，只留它的 v6
+            # 孪生腿：2026-12-09 18:03:58 本机 v4 到该节点的路径失联约 4 分钟
+            # （同一台服务器的 v6 腿全程正常、服务端进程未重启），这 4 分钟里
+            # url-test 组仍把 6 次拨号全交给 v4 腿，17 秒的重试预算用尽 →
+            # turn error。两族同时在场时选谁由测速决定，测速没能及时摘掉死腿，
+            # 就把 v4 腿直接移出候选集合；v6 没了会重新渲染，恢复 v4 腿并剔除
+            # -v6（两条分支互斥，选族权留在 proxyV6 的可用性判断）。
+            #
+            # 不写死节点名：从明文节点清单派生（kind=socks、带 relay 描述、
+            # 以 -v6 结尾，且同名 v4 节点存在）。改名、增减节点都不用改这里。
+            # 限定 relay：只有本机 relay 客户端那条 v4 腿是固定走 v4 的；
+            # xray 的 socks 上游自己按域名解析（实测 v4/v6 都在用），不在这条
+            # 规则里。读 meta 而不是 /run/mihomo/nodes.json：合并器会把 relay
+            # 字段删掉（那是实例声明，不是 mihomo 方言的一部分）。
+            v4_twins="$(jq -r '
+              [ .nodes[] | select(.enabled != false) | .name ] as $all
+              | .nodes[]
+              | select(.enabled != false)
+              | select(.kind == "socks" and has("relay"))
+              | .name
+              | select(endswith("-v6"))
+              | rtrimstr("-v6")
+              | select(. as $b | $all | index($b))
+            ' ${proxyNodesMetaPath} | paste -sd, -)"
+            if [ -n "$v4_twins" ]; then
+              drop_args=(--drop-name "$v4_twins")
+            fi
           fi
         ''}
 
@@ -253,6 +272,7 @@ in
           --tokens ${netPolicyTokensJson} \
           --addresses ${netPolicy.addressTokenFile} \
           --dump-addresses ${netPolicy.directCidrsArtifact} \
+          --url-test-eager \
           "''${drop_args[@]}" \
           --out /run/mihomo/config.merged.yaml
         # 中间文件里有节点地址明文，用完即删（最终配置在 /run/mihomo/config-with-secret.yaml）。

@@ -37,7 +37,7 @@ writeShellApplication {
       mihomo-render --base <yaml> --extra <yaml> --nodes-raw <json> \
                     --nodes-jq <jq> --tokens <json> --addresses <json> \
                     [--drop-suffix <suffix>] [--drop-name <名[,名...]>] \
-                    [--dump-addresses <json>] --out <yaml>
+                    [--url-test-eager] [--dump-addresses <json>] --out <yaml>
 
     必需参数:
       --base       加密的 base 配置（mihomo 方言 YAML）
@@ -51,6 +51,10 @@ writeShellApplication {
       --drop-name   精确名字（逗号分隔）：把这些节点从 proxies 与 proxy-groups
                     成员里删掉（本机有 v6 时用它剔除同节点的 v4 腿）。
                     名字必须命中至少一个节点，否则报错 —— 节点改名后不许静默失效。
+      --url-test-eager  给所有 type: url-test 的组写 lazy: false 与
+                    max-failed-times: 2（select / fallback / load-balance 不动）。
+                    默认的 lazy 体检只在组最近 interval 内被用过才跑，空闲组里的
+                    死节点会一直保持 alive；指数退避又会让「连续 N 次失败」凑不齐。
       --dump-addresses 把合并后的地址表（节点 server/server6 已并入）写到这个
                     路径；net-policy 的 v6 白名单与 token 展开都读这一份，
                     不再各自重算（默认不写）
@@ -61,7 +65,7 @@ writeShellApplication {
     EOF
     }
 
-    base="" extra="" nodes_raw="" nodes_jq="" tokens="" addresses="" out="" drop_suffix="" drop_name="" dump_addresses=""
+    base="" extra="" nodes_raw="" nodes_jq="" tokens="" addresses="" out="" drop_suffix="" drop_name="" url_test_eager="" dump_addresses=""
 
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -73,6 +77,7 @@ writeShellApplication {
         --addresses) addresses="$2"; shift 2 ;;
         --drop-suffix) drop_suffix="$2"; shift 2 ;;
         --drop-name) drop_name="$2"; shift 2 ;;
+        --url-test-eager) url_test_eager=1; shift ;;
         --dump-addresses) dump_addresses="$2"; shift 2 ;;
         --out)       out="$2"; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
@@ -223,6 +228,27 @@ writeShellApplication {
             else . end))
       ' "$workdir/out.json" > "$workdir/out.filtered.json"
       yq -P "$workdir/out.filtered.json" > "$workdir/out.yaml"
+    fi
+
+    # url-test 组关掉懒体检，并让失败计数更快触发强制体检。
+    #
+    # 两个默认值叠在一起会让死节点长期「活着」：
+    #   · lazy: true —— 只有组在最近一个 interval 内被用过才体检；只服务单域名
+    #     的组一旦空闲，检查就整轮跳过，alive 与 delay 停留在故障前的值。
+    #   · max-failed-times: 5 + timeout: 5s —— 指数退避把失败摊到 17 秒以上时，
+    #     计数在 5 秒处被清零，永远凑不满 5 次，强制体检也不会发生。
+    # 2026-12-09 18:03–18:07 就是这样把一次 4 分钟的 v4 链路故障放大成 turn error
+    # （详见 docs/net-invariants.md）。只动 url-test：select 不体检，fallback /
+    # load-balance 的选点语义不同，改这两个字段没有依据。
+    if [ -n "$url_test_eager" ]; then
+      yq -o=json "$workdir/out.yaml" > "$workdir/out.json"
+      jq '
+        ."proxy-groups" = ((."proxy-groups" // []) | map(
+          if .type == "url-test"
+          then .lazy = false | ."max-failed-times" = 2
+          else . end))
+      ' "$workdir/out.json" > "$workdir/out.eager.json"
+      yq -P "$workdir/out.eager.json" > "$workdir/out.yaml"
     fi
 
     # 组成员必须存在。显式 proxies 里写了不存在的名字时，mihomo 在启动阶段以

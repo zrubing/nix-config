@@ -462,6 +462,53 @@
 
             touch "$out"
           '';
+
+        # --url-test-eager 的语义：只改 type: url-test 的组（lazy: false,
+        # max-failed-times: 2），select / fallback 不动；不带参数时一个字段都不加。
+        mihomo-render-url-test-eager =
+          let
+            p = import inputs.nixpkgs { system = "x86_64-linux"; };
+          in
+          p.runCommand "mihomo-render-url-test-eager-check" { nativeBuildInputs = [ p.jq p.yq-go ]; } ''
+            set -euo pipefail
+            d=$(mktemp -d)
+            trap 'rm -rf "$d"' EXIT
+
+            cat > "$d/base.yaml" <<'YAML'
+            proxies:
+              - { name: a }
+            proxy-groups:
+              - { name: G, type: url-test, include-all: true }
+              - { name: S, type: select, proxies: [a] }
+              - { name: F, type: fallback, proxies: [a] }
+            tun: {}
+            dns: {}
+            YAML
+
+            printf 'rules: []\n' > "$d/extra.yaml"
+            printf '{"nodes": []}\n' > "$d/nodes.json"
+            printf '{"dnsDirect":[],"tunnelExclude":[],"realAddressGeosites":[],"fakeip6":null,"forcedProxy":null}\n' > "$d/tokens.json"
+            printf '{}\n' > "$d/addresses.json"
+
+            render() {
+              ${self.packages.x86_64-linux.mihomo-render}/bin/mihomo-render \
+                --base "$d/base.yaml" --extra "$d/extra.yaml" \
+                --nodes-raw "$d/nodes.json" --nodes-jq ${./lib/proxy-nodes.jq} \
+                --tokens "$d/tokens.json" --addresses "$d/addresses.json" "$@"
+            }
+
+            render --url-test-eager --out "$d/eager.yaml"
+            test "$(yq -r '."proxy-groups"[] | select(.name == "G") | .lazy' "$d/eager.yaml")" = "false"
+            test "$(yq -r '."proxy-groups"[] | select(.name == "G") | ."max-failed-times"' "$d/eager.yaml")" = "2"
+            test "$(yq -r '."proxy-groups"[] | select(.name == "S") | has("lazy")' "$d/eager.yaml")" = "false"
+            test "$(yq -r '."proxy-groups"[] | select(.name == "S") | has("max-failed-times")' "$d/eager.yaml")" = "false"
+            test "$(yq -r '."proxy-groups"[] | select(.name == "F") | has("lazy")' "$d/eager.yaml")" = "false"
+
+            render --out "$d/plain.yaml"
+            test "$(yq -r '."proxy-groups"[] | select(.name == "G") | has("lazy")' "$d/plain.yaml")" = "false"
+
+            touch "$out"
+          '';
       };
 
       # 官方形态通用入口：nix run .#clan -- secrets|vars|...
