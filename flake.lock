@@ -731,11 +731,11 @@
         "systems": "systems_7"
       },
       "locked": {
-        "lastModified": 1796539101,
-        "narHash": "sha256-GdbvJgIiMohnFfsPAjgdZemY50qJgypTSupd6pDVfns=",
+        "lastModified": 1796741889,
+        "narHash": "sha256-47GMbeXoQMzpnc+NGPnngC6sNgTtn6A3cTB7PsDtgs0=",
         "owner": "numtide",
         "repo": "llm-agents.nix",
-        "rev": "08b7e31f36a9e1edbbe03075e53bf384193cb41d",
+        "rev": "658b3c0a0f2b76e860dd2ba1c5ee6bd5798279c9",
         "type": "github"
       },
       "original": {
@@ -783,11 +783,11 @@
     "mysecrets": {
       "flake": false,
       "locked": {
-        "lastModified": 1796663991,
-        "narHash": "sha256-m6hwRbfowodP3nEPX44rhmr06SEisgFwUvdFS6408/4=",
+        "lastModified": 1796781117,
+        "narHash": "sha256-2kdsFrXc7MRrJuhk8hwcYpWjqrMy1HBRblZ3nLAcdPQ=",
         "ref": "main",
-        "rev": "9559d919c1399ddc7dda7f7b52ca3b20b110eccd",
-        "revCount": 457,
+        "rev": "0bdfec857d800736d791bebff7eb594452943383",
+        "revCount": 462,
         "type": "git",
         "url": "ssh://git@github.com/zrubing/nix-secrets.git"
       },
@@ -1151,11 +1151,11 @@
     },
     "nixpkgs_8": {
       "locked": {
-        "lastModified": 1796122893,
-        "narHash": "sha256-yWdn0ZJynCd2MH6Phnh4CBRNBgvkEQt07eGAvPh0yQ8=",
+        "lastModified": 1796307004,
+        "narHash": "sha256-sIqF3AGEo0BfrfsKxVQ5jdtEAwMInffjfJ5QCdL83lw=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "0239e8531fa85b5e6c75eb4bac462c20a9aae230",
+        "rev": "9166c1c574e359658c018c4a8a852ded7e553a18",
         "type": "github"
       },
       "original": {
