@@ -13,9 +13,7 @@ let
   hm = config.lib;
   desktopCfg = config.${namespace}.desktop;
 
-  librime-dir = "${config.xdg.dataHome}/emacs/librime";
   tdlib-dir = "${config.xdg.dataHome}/tdlib";
-  rime-data-dir = "${config.xdg.dataHome}/rime-data";
 
   # tdlib's transitive shared library dependencies
   tdlib-pkg = pkgs.unstable.tdlib;
@@ -59,11 +57,7 @@ let
     programs.fish.shellAliases = shellAliases;
     programs.fish.shellInit = envExtra;
 
-    home.activation.installEmacslib = hm.dag.entryAfter [ "writeBoundary" ] ''
-      mkdir -p ${librime-dir}
-      ${pkgs.rsync}/bin/rsync -avz --chmod=D2755,F744 ${pkgs.librime}/ ${librime-dir}/
-      mkdir -p ${rime-data-dir}
-      ${pkgs.rsync}/bin/rsync -avz --chmod=D2755,F744 ${pkgs.rime-ice}/ ${rime-data-dir}/
+    home.activation.installTdlib = hm.dag.entryAfter [ "writeBoundary" ] ''
       mkdir -p ${tdlib-dir}
       ${pkgs.rsync}/bin/rsync -avz --chmod=D2755,F744 ${tdlib-pkg}/ ${tdlib-dir}/
       # Copy transitive .so dependencies (openssl, zlib, libstdc++) so

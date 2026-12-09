@@ -146,6 +146,7 @@ in
       # 与 ~/.claude/skills（Claude Code），源见 modules/home/skills。
       skills.enable = true;
       fcitx5.enable = true;
+      rime.enable = true;
       fuzzel.enable = true;
       packages = {
         enable = true;
