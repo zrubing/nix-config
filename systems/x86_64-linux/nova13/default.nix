@@ -205,6 +205,7 @@ in
         modules.packages.tools.ai.ollama.enable = lib.mkForce false;
         ghostty.enable = lib.mkForce false;
         modules.fcitx5.enable = lib.mkForce false;
+        modules.rime.enable = lib.mkForce false;
         programs.wechat.enable = lib.mkForce false;
         gpui-shell.enable = lib.mkForce false;
         wayle.enable = lib.mkForce false;

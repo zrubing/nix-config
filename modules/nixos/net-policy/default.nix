@@ -61,6 +61,21 @@ let
   # 去重后的一份完整地址表：loopback 与网段之间可能重复（当前没有，但不该靠人保证）。
   allAddresses = lib.unique (cfg.bypassProxyLoopback ++ cfg.bypassProxyCidrs);
 
+  # fakeip 段：本地伪造的地址，只有客户端自己知道它对应哪个域名。
+  #
+  # 它一旦作为**目标**离开本机就必然失败：出口拿到 198.18.x 只能照原样 send_to，
+  # 而 198.18.0.0/15 是 RFC 2544 的测试段，任何出口都路由不到。
+  #
+  # 实测（2026-12-09）：系统解析器被 tun 接管后，任何本地解析都返回 fakeip，于是
+  # 「应用 → 本机代理」这一段里只要有一跳把域名还原丢了（实测 sib 交给下一跳的是
+  # 域名，服务端收到的却是 198.18.0.4），每周上百条无效隧道流量就出现了：
+  #   tuic-server: UDP send failed target=198.18.0.4:3478 error=Operation not permitted
+  # 这类包没有任何正确出路，所以在这里兜底 reject —— 本机立刻失败，不进隧道、不刷日志。
+  #
+  # 放在所有规则最前面：它是地址层面的不变量，与分流策略无关。域名被正确还原时
+  # 目标是域名，ip_cidr 不匹配，所以正常流量完全不受影响。
+  fakeipRanges = [ "198.18.0.0/15" ] ++ lib.optional (cfg.fakeipInet6Range != null) cfg.fakeipInet6Range;
+
   # 期望值快照：给运行时自检用（避免脚本里再抄一遍常量）。
   expectedJson = (pkgs.formats.json { }).generate "net-policy-expected.json" {
     ports = map toString cfg.bypassProxyPorts;
@@ -280,13 +295,34 @@ in
   options.${namespace}.netPolicy = {
     bypassProxyPorts = lib.mkOption {
       type = with lib.types; listOf port;
-      default = [ 123 ];
+      default = [
+        123
+        # STUN / TURN：探测本机公网映射的 UDP。
+        #   · 经代理出去，应用拿到的是出口地址，而出口不接收入向连接，P2P 反而
+        #     更不通 —— 语义上就不该走代理；
+        #   · 实测 2026-12-09：这类流量被送到只有 v6 出口的节点上，每包一条
+        #     `UDP send failed: Operation not permitted`，每小时几百条；
+        #   · 它还是 fakeip 泄漏的载体：应用拿 198.18.x 当目标，同一 UDP 关联里
+        #     后续报文不再走 fakeip 反查，假地址被原样送到出口。
+        # 按端口直连一次解决三件事：能拿到真实映射、不产生无效隧道流量、
+        # 假地址不再有机会进隧道。
+        3478
+        5349
+        19302
+        19305
+        19307
+        19309
+      ];
       description = ''
         目标端口命中这些值的流量**永不进代理**。
 
         当前只有 123（NTP）：校时一旦经代理出境，就变成「时钟准不准取决于代理
         节点是否活着」。2026-10-26 实测 nova13 因此偏了 45 分钟（开机 27 小时
         没有一次成功 step），并让当天的事故复盘差点被日志时间戳带偏。
+
+        STUN/TURN（3478、5349、19302、19305、19307、19309）同理且更直接：
+        这类流量的目的就是「知道自己被 NAT 成了什么样」，走代理得到的是出口的
+        地址，而出口不接收入向连接，等于既测不出可用的映射、又白烧一条隧道。
       '';
     };
 
@@ -725,6 +761,11 @@ in
       readOnly = true;
       default = [
         {
+          ip_cidr = fakeipRanges;
+          action = "reject";
+        }
+      ] ++ [
+        {
           port = cfg.bypassProxyPorts;
           outbound = "直连";
         }
@@ -736,7 +777,8 @@ in
       type = lib.types.listOf lib.types.str;
       internal = true;
       readOnly = true;
-      default = map (p: "DST-PORT,${toString p},直连") cfg.bypassProxyPorts
+      default = map (c: "IP-CIDR,${c},REJECT,no-resolve") fakeipRanges
+        ++ map (p: "DST-PORT,${toString p},直连") cfg.bypassProxyPorts
         ++ lib.concatMap mihoRule cfg.rules;
       description = ''
         mihomo 方言的 rules 字符串数组（含 bypassProxyPorts 的直连规则）。
@@ -834,7 +876,18 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        # 客户端（sib/mihomo）重启时，systemd-resolved 处理 tun 的 `~.` 公告是
+        # 异步的：`after=` 只保证进程起来了，不保证公告已被 resolved 落库。断言
+        # 抢在中间跑就会把「还没接管」误报成「从未接管」，而它同时还会让
+        # `nixos-rebuild` 以非零码退出（实测 2026-12-09）。
+        #
+        # 有界重试：判据是「最终状态」，不是「启动瞬间」。真违规时耗尽次数照样
+        # 变红，所以没有放宽断言，只是不再把时序噪声当成故障。
+        Restart = "on-failure";
+        RestartSec = 2;
       };
+      startLimitBurst = 5;
+      startLimitIntervalSec = 60;
       script = clientCheck.script;
     };
   };
