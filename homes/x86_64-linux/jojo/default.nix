@@ -121,6 +121,11 @@ in
       enable = true;
       type = "doom";
     };
+    neomacs.enable = true;
+    # 编辑器 daemon/client 选择：gnu = GNU Emacs 的 services.emacs；
+    # neomacs = Neomacs daemon（需 neomacs.enable = true）。
+    # 改这一行 rebuild，Mod+X / $EDITOR / emacsclient.desktop 会一起切换。
+    editor.runtime = "neomacs";
     terminal = "ghostty";
     ghostty.enable = true;
     gpg.enable = true;

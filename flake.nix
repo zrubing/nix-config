@@ -109,6 +109,17 @@
       flake = false;
     };
 
+    # Neomacs：Rust/GPU 重写的 Emacs fork。它的启动链不经过 GNU 的
+    # `startup--load-user-init-file`，Doom 的 early-init reroute 不会发生，
+    # 所以用 modules/home/neomacs/init.el 的 shim 补齐 `config.el` 的加载。
+    #
+    # 不 follows 本仓库 nixpkgs：上游按自己 flake.lock 里的 nixpkgs 构建并推到
+    # eval-exec.cachix.org，nixpkgs rev 一变 store path 全变、缓存必然 404
+    # （同 noctalia 的理由）。
+    neomacs = {
+      url = "github:eval-exec/neomacs/v0.0.22";
+    };
+
     flake-utils.url = "github:numtide/flake-utils";
 
     flake-utils-plus = {

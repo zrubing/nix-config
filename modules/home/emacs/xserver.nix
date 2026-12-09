@@ -15,10 +15,12 @@ in
   config = mkIf pkgs.stdenv.isLinux {
     home.packages = [ emacsPkg ];
     services.emacs = {
-      enable = true;
+      # runtime 选 neomacs 时只保留 GNU Emacs 包，不启用它的 daemon。
+      enable = config.${namespace}.editor.runtime == "gnu";
       package = emacsPkg;
       client = {
-        enable = true;
+        # desktop entry 统一由 modules/home/editor 提供，指向当前 runtime 的 client。
+        enable = false;
         arguments = [ " --create-frame" ];
       };
       startWithUserSession = "graphical";

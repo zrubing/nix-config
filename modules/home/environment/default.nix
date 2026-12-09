@@ -1,5 +1,6 @@
 {
   config,
+  namespace,
   ...
 }:
 let
@@ -18,12 +19,12 @@ in
       # Force apps to use wayland
       NIXOS_OZONE_WL = 1;
 
-      SUDO_EDITOR = "emacsclient --create-frame";
+      # 统一走 internal.editor.runtime 选中的 client（ec 包装器已带
+      # --create-frame 与 -a '' 兜底）。
+      SUDO_EDITOR = config.${namespace}.editor.client;
 
-      # kubectl edit 默认编辑器（绝对路径）。kubectl 用非交互子 shell 调编辑器，
-      # 拿到的是最小 PATH，找不到 emacsclient；用 per-user profile 稳定软链，升级不变。
-      # -c 开新 frame；-a '' 在 daemon 未起时自动启动。
-      KUBE_EDITOR = "/etc/profiles/per-user/${username}/bin/emacsclient -c -a ''";
+      # kubectl edit 默认编辑器：走 ec 包装器（绝对路径，非交互子 shell 也能找到）。
+      KUBE_EDITOR = config.${namespace}.editor.client;
 
       # Rust / Cargo
       CARGO_HOME = "/home/${username}/.cargo";
