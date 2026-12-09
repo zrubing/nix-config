@@ -1,0 +1,151 @@
+--- a/lib/dsh-capabilities.js
++++ b/lib/dsh-capabilities.js
+@@ -510,10 +510,10 @@
+    * The delivery mode one continued prompt uses.
+    *
+    * @param requested - the caller's own `mode` argument, when it named one.
+-   * @returns 'steer' or 'queue'.
++   * @returns 'steer', 'queue', or 'interrupt'.
+    */
+   function deliveryMode(requested) {
+-    if (requested === 'steer' || requested === 'queue') return requested
++    if (requested === 'steer' || requested === 'queue' || requested === 'interrupt') return requested
+     if (busyMode === 'steer' || busyMode === 'queue') return busyMode
+     return busyEnterSetting(ctx) ?? 'queue'
+   }
+@@ -1053,6 +1053,7 @@
+     /** Delivery facts, added to every return below. */
+     const deliveryPayload = () => ({
+       ...(deliveryInfo?.mode ? { mode: deliveryInfo.mode } : {}),
++      ...(didInterrupt ? { interrupted: true } : {}),
+       ...(deliveryInfo?.via === 'agent' && authority?.sessionId ? { from: authority.sessionId } : {}),
+     })
+ 
+@@ -1084,6 +1085,19 @@
+         wasRunning = false
+       }
+     }
++    /** The delivery mode this call asked for, resolved before any turn it may stop. */
++    const requestedMode = create ? 'queue' : deliveryMode(mode)
++    /**
++     * The turn an `interrupt` stopped, so the wait below can skip its end.
++     *
++     * `interrupt` is a cancel plus a follow-up: the stopped turn's own end is not
++     * this prompt's answer, and neither is the partial text it produced. The stop
++     * happens only once everything else about this call has succeeded, so a bad
++     * preset or model leaves the running work alone.
++     */
++    let interruptedTurn
++    /** Whether this call actually stopped a running turn (idle sessions interrupt nothing). */
++    let didInterrupt = false
+     /** How the prompt was admitted: which delivery mode, and whether it was labelled. */
+     let deliveryInfo
+ 
+@@ -1128,7 +1142,22 @@
+           })
+         }
+       }
+-      const delivery = create ? 'queue' : deliveryMode(mode)
++      if (requestedMode === 'interrupt' && wasRunning) {
++        interruptedTurn = await currentTurn(sessionId)
++        try {
++          // The Agent keeps its inbox, so work this caller queued earlier still runs.
++          controller.cancel({ sessionId })
++          didInterrupt = true
++        } catch (error) {
++          throw new McpError(
++            ERROR_CODES.invalidParams,
++            `Session "${sessionId}" could not be interrupted: ${errorText(error)}`,
++          )
++        }
++      }
++      // An interrupted prompt is admitted as a follow-up: the Agent it just
++      // aborted latches the wake and opens a fresh turn, which is this prompt's.
++      const delivery = requestedMode === 'interrupt' ? 'queue' : requestedMode
+       // An internal caller's message carries its own durable source, so the
+       // target session's transcript shows which session sent it. Every other
+       // caller keeps the controller's own `user` source.
+@@ -1180,9 +1209,14 @@
+     const release = await acquireTurnSlot(combined)
+     // A queued prompt joins the *next* turn, so the running turn's end is not
+     // this prompt's answer: ignore it and wait for the turn that consumes it.
+-    const skipTurnEndThrough = wasRunning && deliveryInfo?.mode === 'queue'
+-      ? await currentTurn(sessionId)
+-      : undefined
++    // An interrupted prompt skips the turn it stopped by number instead: that
++    // turn can end while the follow-up is still being admitted, which would make
++    // a fresh `currentTurn` lookup name the new turn and wait for a later one.
++    const skipTurnEndThrough = interruptedTurn !== undefined
++      ? interruptedTurn
++      : wasRunning && deliveryInfo?.mode === 'queue'
++        ? await currentTurn(sessionId)
++        : undefined
+     let outcome
+     try {
+       outcome = await followToTurnEnd(sessionId, { beforeSeq, signal: combined, skipTurnEndThrough, onEvent })
+@@ -1620,7 +1654,9 @@
+       assertCallerMay(sessionId, context?.caller)
+       // An unnamed mode stays unnamed: the delivery policy decides, which is what
+       // lets this follow the deployment's own busy-Enter setting.
+-      const mode = args.mode === 'steer' ? 'steer' : args.mode === 'queue' ? 'queue' : undefined
++      const mode = args.mode === 'steer' || args.mode === 'queue' || args.mode === 'interrupt'
++        ? args.mode
++        : undefined
+       const outcome = await runTurn({
+         sessionId,
+         prompt,
+--- a/lib/capabilities/definitions.js
++++ b/lib/capabilities/definitions.js
+@@ -55,7 +55,9 @@
+       'Send one prompt to an EXISTING DeepSeek Harness session (resuming it if it is not live) and return',
+       'the assistant\'s final text. Use the `sessionId` returned by dsh_run_prompt or dsh_list_sessions',
+       'so the Harness keeps the session\'s context and workspace. `permissionPreset` re-pins the',
+-      'session\'s sandbox mode and approval policy before this prompt is admitted.',
++      'session\'s sandbox mode and approval policy before this prompt is admitted. When the session',
++      'is already running, `mode` decides how this prompt is admitted: "steer" joins the running',
++      'turn, "interrupt" stops it and starts a new turn, "queue" waits for the current one to finish.',
+     ].join(' '),
+     inputSchema: {
+       type: 'object',
+@@ -64,8 +66,8 @@
+         prompt: { type: 'string', minLength: 1, description: 'The user message to send.' },
+         mode: {
+           type: 'string',
+-          enum: ['queue', 'steer'],
+-          description: '"queue" waits for the current turn and keeps the message for the next one; "steer" injects it mid-turn at the next step. Omit it to follow this deployment\u2019s own busy-Enter setting (ui-conversation.busyEnter), which is what the Web composer obeys.',
++          enum: ['queue', 'steer', 'interrupt'],
++          description: '"queue" waits for the current turn and keeps the message for the next one; "steer" injects it into the running turn at its next step boundary without stopping that turn; "interrupt" stops the running turn first (a cancel that keeps queued inbox work) and then runs this prompt as the next turn. Choose "interrupt" when the new message replaces what the session is doing \u2014 a correction, a change of direction, or a stop; choose "steer" when it adds a constraint or detail the running turn should absorb on its way; choose "queue" when it can wait its turn. Ask the caller when you cannot tell whether the message replaces or extends the running work. Omit it to follow this deployment\u2019s own busy-Enter setting (ui-conversation.busyEnter), which is what the Web composer obeys.',
+         },
+         permissionPreset: {
+           type: 'string',
+@@ -564,7 +566,7 @@
+   {
+     name: 'dsh_cancel_session',
+     title: 'Cancel a DeepSeek Harness turn',
+-    description: 'Cancel the active turn of a DSH session without dropping its pending inbox.',
++    description: 'Cancel the active turn of a DSH session without dropping its pending inbox. To stop the running turn and send a new prompt in one step, use dsh_continue_session with mode "interrupt".',
+     inputSchema: {
+       type: 'object',
+       properties: {
+--- a/docs/zh/tools.md
++++ b/docs/zh/tools.md
+@@ -9,7 +9,7 @@
+ | MCP 工具 | 用途 |
+ |---|---|
+ | `dsh_run_prompt` | 启动一个**新的** DSH 会话并运行一个提示词；返回助手最终的文本和新的 `sessionId`。支持 `cwd`、`agentPreset`、`permissionPreset`、`model`（`provider/model`）、`wait: false`、`timeoutMs`。 |
+-| `dsh_continue_session` | 向一个**已有**会话发送提示词（若它处于冷状态则恢复它）。保留会话的上下文和工作区；`permissionPreset` 在提示词之前重新固定会话的沙箱模式和审批策略，`model`（`provider/model`）覆盖会话的模型。未提供 `model` 时，会话沿用当前正在运行的模型。 |
++| `dsh_continue_session` | 向一个**已有**会话发送提示词（若它处于冷状态则恢复它）。保留会话的上下文和工作区；`permissionPreset` 在提示词之前重新固定会话的沙箱模式和审批策略，`model`（`provider/model`）覆盖会话的模型。未提供 `model` 时，会话沿用当前正在运行的模型。`mode` 决定繁忙时如何投递：`queue` 排到当前回合之后，`steer` 在下一步插入，`interrupt` 先取消正在运行的回合（保留已排队的收件箱）再把本提示词作为下一回合运行。 |
+ | `dsh_ask_session` | 向某个会话提出一个它**必须回答**的问题，并等待答案。问题会获得一个 id（`q-…`），而调用不会先返回——提问的回合在没有答案的情况下无法结束。只有被问到的会话可以回答；问题未决期间，只携带 id 的提醒会注入目标会话自己的后续步骤（绝不会唤醒它）。`timeoutMs`（默认 0）设置可选的截止时间。 |
+ | `dsh_answer_question` | 由被问到的会话按 id 回答一个必须回复的问题。正在等待的 `dsh_ask_session` 调用会返回这段文本，提问的回合继续。 |
+ | `dsh_get_question` | 按 id 读取一个必须回复的问题：问题文本、提问者、提问时间、已发送多少条提醒，以及答案（如果已存在）。提醒只携带 id；目标会话正是通过这里重新读到问题的。 |
+--- a/docs/en/tools.md
++++ b/docs/en/tools.md
+@@ -9,7 +9,7 @@
+ | MCP tool | Purpose |
+ |---|---|
+ | `dsh_run_prompt` | Start a **new** DSH session and run one prompt; returns the assistant's final text and the new `sessionId`. Supports `cwd`, `agentPreset`, `permissionPreset`, `model` (`provider/model`), `wait: false`, `timeoutMs`. |
+-| `dsh_continue_session` | Send a prompt to an **existing** session (resuming it if it is cold). Keeps the session's context and workspace; `permissionPreset` re-pins the session's sandbox mode and approval policy before the prompt, and `model` (`provider/model`) overrides the session's model. Without `model` the session keeps the model it already runs. |
++| `dsh_continue_session` | Send a prompt to an **existing** session (resuming it if it is cold). Keeps the session's context and workspace; `permissionPreset` re-pins the session's sandbox mode and approval policy before the prompt, and `model` (`provider/model`) overrides the session's model. Without `model` the session keeps the model it already runs. `mode` decides how a busy session admits the prompt: `queue` waits for the running turn, `steer` injects at the next step, and `interrupt` cancels the running turn first (queued inbox work is kept) and then runs this prompt as the next turn. |
+ | `dsh_ask_session` | Ask one session a question it **must answer**, and wait for the answer. The question gets an id (`q-…`), and the call does not return first — the asking turn cannot end without one. Only the addressed session may answer; while the question is open, the id-only reminder is injected into the target's own next steps (never a wake-up). `timeoutMs` (default 0) sets an optional deadline. |
+ | `dsh_answer_question` | Answer a must-reply question by id, from the addressed session. The waiting `dsh_ask_session` call returns this text and the asking turn continues. |
+ | `dsh_get_question` | Read a must-reply question by id: its text, who asked, when, how many reminders were sent, and the answer once it exists. Reminders carry only the id; this is how the target reads the question again. |
