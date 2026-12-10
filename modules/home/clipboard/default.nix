@@ -42,10 +42,32 @@ let
     export CLIPHIST_PREVIEW_LINES="${toString cfg.lines}"
     ${builtins.readFile ./picker.sh}
   '';
+
+  # 微信（X11 客户端）的「复制图片」只把 RWTemp 缓存文件的 URI 写进剪贴板，
+  # 没有任何 image/* target，按 image/png 取数据的目标一律拿不到东西。
+  # 脚本头部有完整的实测 MIME 列表与取舍说明。
+  wechatImageBridge = pkgs.writeShellApplication {
+    name = "clipboard-wechat-image";
+    runtimeInputs = [
+      pkgs.wl-clipboard
+      pkgs.imagemagick
+      pkgs.coreutils
+      pkgs.gnugrep
+      pkgs.gnused
+    ];
+    text = builtins.readFile ./wechat-image.sh;
+  };
 in
 {
   options.${namespace}.clipboard = with types; {
     enable = mkBoolOpt false "Enable clipboard history (cliphist + fuzzel image previews)";
+
+    wechatImageBridge = mkBoolOpt true ''
+      把微信「复制图片」留下的 file:// URI 转成真正的 image/png。
+
+      微信 Linux 4.x 复制图片时只写缓存文件路径，不写像素，导致浏览器 / Feishu /
+      GIMP 等按 image/png 取数据的目标 Ctrl+V 无反应，剪贴板历史里也只有一条路径。
+    '';
 
     previewHeight = mkOption {
       type = ints.positive;
@@ -87,6 +109,23 @@ in
           RestartSec = 2;
         };
       };
+
+      # 用 wl-paste --watch 而不是轮询：它走 data-control，不要求客户端持有键盘
+      # 焦点，微信失焦后也能立刻拿到这次复制。xwayland-satellite 的桥接依赖
+      # wl_data_device + 键盘 serial，做不到这一点。
+      #
+      # Restart=always：compositor 重启或 data-control 设备消失时 wl-paste 是
+      # 以 0 退出的，on-failure 不会重拉，剪贴板转换会静默停摆。
+      wechat-image = mkIf cfg.wechatImageBridge (
+        sessionUnit "Turn WeChat copied image URI into image/png"
+        // {
+          Service = {
+            ExecStart = "${wlPasteBin} --type text/uri-list --watch ${lib.getExe wechatImageBridge}";
+            Restart = "always";
+            RestartSec = 2;
+          };
+        }
+      );
 
       # 微信等 X11 程序的 CLIPBOARD 要经 xwayland-satellite 桥接：卫星先向源程序要
       # TARGETS/数据，源程序慢或卡住时 Wayland 侧读取会整体失败（dsh-tui 每个后端只等
