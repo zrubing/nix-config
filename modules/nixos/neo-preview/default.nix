@@ -14,8 +14,9 @@ let
   #
   # 页面只读：列会话 + 定时刷新 /preview（JPEG）。登录/2FA/扫码需要真实
   # 输入，走 /vnc*（noVNC，接到 headless 实例的 Xvfb display）。
-  # 唯一的写接口是 POST .../help/resolve：人在 noVNC 里处理完后把控制权
-  # 交还给 agent；其余 /api/* 写请求一律 403。
+  # helpResolve.enable 时额外放行 POST .../help/resolve：人在 noVNC 里处理
+  # 完后把控制权交还给 agent；其余 /api/* 写请求一律 403。官方容器里的
+  # claw-server 0.0.93 没有 human-help 工具，这种部署把它关掉。
   # 鉴权边界是 ET 网络本身：Caddy 只做透传，不额外加账号。
   watchPage = pkgs.writeTextDir "index.html" ''
     <!doctype html>
@@ -56,8 +57,8 @@ let
       ${lib.optionalString cfg.vnc.enable ''
       <div class="row">
         <a id="takeover" href="/vnc/vnc.html?autoconnect=1&amp;resize=scale" target="_blank" rel="noopener">接管</a>
-        <button id="resolve" type="button">交还控制</button>
-        <span id="action"></span>
+        ${lib.optionalString cfg.helpResolve.enable ''<button id="resolve" type="button">交还控制</button>
+        <span id="action"></span>''}
       </div>
       ''}
       <div id="wrap">
@@ -200,6 +201,7 @@ let
           flush_interval -1
         }
       }
+      ${lib.optionalString cfg.helpResolve.enable ''
       # 唯一放行的写请求：人工在 noVNC 里处理完登录/2FA 后交还控制权。
       # 只匹配 resolve，别的 POST 仍落到下面的 403。
       @help_resolve {
@@ -209,7 +211,7 @@ let
       handle @help_resolve {
         reverse_proxy ${cfg.upstream}
       }
-      ${lib.optionalString cfg.vnc.enable ''
+      ''}      ${lib.optionalString cfg.vnc.enable ''
       # 人工接管：noVNC 静态页 + WebSocket。handle_path 去掉 /vnc 前缀后，
       # 页面里的相对路径（app/*、websockify）正好落到 upstream 的根。
       handle_path /vnc* {
@@ -249,6 +251,17 @@ in
       type = types.str;
       default = "127.0.0.1:9210";
       description = "BrowserOS Neo claw-server 的 loopback 地址。";
+    };
+
+    helpResolve = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          是否暴露 POST .../help/resolve（人工接管后交还控制）。需要
+          claw-server 带 human-help 工具；官方容器 0.0.93 没有，设 false。
+        '';
+      };
     };
 
     vnc = {

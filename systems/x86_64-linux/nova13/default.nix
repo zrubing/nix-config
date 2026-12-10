@@ -38,12 +38,9 @@ in
         # （见 modules/home/hermes）。只给 jojo：extraOptions 同时喂给 hiar，
       # 两个 gateway 会用同一个 bot token 抢同一个 Telegram 更新。
         internal.modules.hermes.enable = true;
-        # BrowserOS Neo 的 help 事件 → Telegram；走 ali ET 到本机的
-        # neo-preview 代理（10.144.200.3:9212），只在确实有待接管请求时发。
-        internal.modules.neo-help-notify.enable = true;
-        # headless 实例的二进制由系统服务按 store 路径引用；装进用户 profile
-        # 只是为了 SSH 上来能直接 `browseros-neo` 排障（同一个派生）。
-        home.packages = [ pkgs.${namespace}.browseros-neo ];
+        # 官方容器的 claw-server 0.0.93 没有 request_human_help，help/events
+        # 永远是 v0；需要 Telegram 通知时再启用（见 modules/home/neo-help-notify）。
+        internal.modules.neo-help-notify.enable = false;
         home.activation.configureMultica = inputs.home-manager.lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         config_file="$HOME/.multica/config.json"
         mkdir -p "$(dirname "$config_file")"
@@ -140,21 +137,23 @@ in
   ${namespace} = {
     user.name = "jojo";
 
-    # 手机/DSH 的浏览器后端。nova13 没有桌面，headless Chromium 跑在
-    # Xvfb :99 上；DSH 通过本机 BrowserClaw MCP（127.0.0.1:9010）驱动，
-    # 需要登录/2FA/扫码时手机经 ali ET 打开 preview，点「接管」走 noVNC。
-    browseros-headless = {
+    # 手机/DSH 的浏览器后端：官方 headless 容器（host 网络 -> sib）。
+    # 容器内端口固定 9010/9210/9110，重启换 netns，不会像宿主进程那样漂端口。
+    # DSH 走 127.0.0.1:9010；手机经 ET 的 9212 看 preview、点「接管」进官方 viewer。
+    browseros-container = {
       enable = true;
       user = "jojo";
     };
 
-    # 只读 preview 代理 + /vnc* 接管入口；上游是本机的 headless 实例
-    # （claw-server 127.0.0.1:9210、novnc 127.0.0.1:6080）。
+    # 只读 preview 代理 + /vnc* 接管入口；上游是容器里的 claw-server
+    # （127.0.0.1:9210）和官方 noVNC（127.0.0.1:6080）。
     neo-preview = {
       enable = true;
       listenAddress = "10.144.200.3";
       vnc.enable = true;
-      extraAfterUnits = [ "browseros-headless.service" ];
+      # 官方镜像的 claw-server 0.0.93 没有 human-help 工具，resolve 是空操作。
+      helpResolve.enable = false;
+      extraAfterUnits = [ "podman-neo.service" ];
     };
 
     # Multica 自托管：podman 容器（backend/web）+ 本机 postgres，固定在本机，

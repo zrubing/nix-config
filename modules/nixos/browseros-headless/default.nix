@@ -39,6 +39,101 @@ let
   # Xvfb 默认不开访问控制，同一台机器上的其他用户也能连上 display 并
   # 操作这个浏览器（profile 里有登录态）。用 xauth cookie 把 display
   # 锁给服务用户；cookie 文件在 RuntimeDirectory 里，只有该用户可读。
+  # BrowserClaw 会把上次选中的端口写回 config.json。重启时旧 claw-server 不
+  # 是主进程，可能比浏览器晚几百毫秒退出；新实例看到 9210 还被占，就会把
+  # server 漂到 9211 并写回配置——neo-preview 的 upstream 是固定 9210，从此
+  # 预览 API 全 404。所以每次启动前先等三个端口空出来，再把端口钉回去。
+  portGuard = pkgs.writeShellApplication {
+    name = "browseros-headless-ports";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.iproute2
+      pkgs.jq
+      pkgs.procps
+    ];
+    text = ''
+      set -eu
+      config="$1"
+      profile="$(dirname "$(dirname "$config")")"
+
+      # 同机只应该有一个 headless 实例。旧实例的 claw-server 是 detached
+      # 子进程，实测会活过 systemd 的 stop，继续占着 9210/9211；新实例发现
+      # 端口被占就把 server 漂到 9212，而 neo-preview 的 upstream 固定 9210。
+      # 这台机器没有桌面实例（GUI 在 zen14），可以安全地按名字清场。
+      pkill -f 'browseros-claw-server' 2>/dev/null || true
+      pkill -f 'opt/browserclaw/browserclaw' 2>/dev/null || true
+      # 不能只 sleep 2：pkill 是异步的，旧 server 可能在 socket 检查之后才
+      # 退出，于是检查通过、浏览器启动时又撞上刚生成的 TIME-WAIT。先等
+      # 进程真的消失，socket 已经进入终态，后面的状态检查才有意义。
+      for _ in $(seq 1 30); do
+        if ! pgrep -f 'browseros-claw-server' >/dev/null 2>&1 &&
+           ! pgrep -f 'opt/browserclaw/browserclaw' >/dev/null 2>&1; then
+          break
+        fi
+        sleep 1
+      done
+
+      # 不能只探测“有没有人在 listen”：旧 claw-server 被 kill 后，它和
+      # Caddy/Hermes 之间的连接会在 9210 上留下 TIME-WAIT，而 BrowserClaw
+      # 的 bind 不带 SO_REUSEADDR，照样 EADDRINUSE，于是端口漂到 9211/9212。
+      # 所以按 socket 状态等：本地端口上任何状态（LISTEN/TIME-WAIT/...）
+      # 都算占用，直到全部消失（TIME-WAIT 最长 60s）。
+      # 9212 故意不查：Caddy 自己监听 10.144.200.3:9212，不是浏览器端口。
+      port_busy() {
+        ss -tanH | awk -v p=":$1" '$4 ~ p"$" {found=1} END {exit !found}'
+      }
+
+      busy=0
+      for _ in $(seq 1 120); do
+        busy=0
+        for port in 9010 9011 9012 9013 9210 9211 9213 9110 9111 9112 9113; do
+          if port_busy "$port"; then
+            busy=1
+          fi
+        done
+        [ "$busy" = 0 ] && break
+        sleep 1
+      done
+      if [ "$busy" != 0 ]; then
+        echo "BrowserClaw ports still occupied after 120s" >&2
+        ss -tanH | awk '$4 ~ /:(901[0-9]|921[0-9]|911[0-9])$/ {print}' >&2 || true
+        exit 1
+      fi
+
+      # 端口是 BrowserClaw 写回的运行期状态；上一次漂移会留在 config 里。
+      # 每次启动前钉回固定端口组，保证 preview upstream 永远是 9210。
+      if [ -s "$config" ] && jq -e . >/dev/null 2>&1 < "$config"; then
+        tmp="$(mktemp "$config.XXXXXX")"
+        if jq '.ports = {"cdp":9110,"proxy":9010,"server":9210}' "$config" > "$tmp"; then
+          chmod --reference="$config" "$tmp"
+          mv -f "$tmp" "$config"
+        else
+          rm -f "$tmp"
+        fi
+      fi
+
+      # 旧进程留下的 singleton 锁会让 Chromium 以为已有实例在跑。
+      rm -f "$profile/SingletonLock" "$profile/SingletonSocket" "$profile/SingletonCookie"
+    '';
+  };
+
+  # 端口钉死之后还要确认 preview API 真的在 9210：BrowserClaw 的端口选择
+  # 是黑盒，失败要显式让 unit 失败并重来，而不是让 Caddy 静默 502。
+  waitServer = pkgs.writeShellApplication {
+    name = "browseros-headless-wait-server";
+    text = ''
+      set -eu
+      for _ in $(seq 1 30); do
+        if (exec 3<>/dev/tcp/127.0.0.1/9210) 2>/dev/null; then
+          exit 0
+        fi
+        sleep 1
+      done
+      echo "preview API 9210 not listening after 30s" >&2
+      exit 1
+    '';
+  };
+
   xauthSetup = pkgs.writeShellApplication {
     name = "xvfb-browseros-xauth";
     runtimeInputs = [
@@ -136,6 +231,7 @@ in
 
     systemd.services.xvfb-browseros = {
       description = "Xvfb display for headless BrowserOS Neo";
+      startLimitIntervalSec = 0;
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
         User = cfg.user;
@@ -174,6 +270,7 @@ in
 
     systemd.services.browseros-headless = {
       description = "BrowserOS Neo headless browser (BrowserClaw MCP + preview API)";
+      startLimitIntervalSec = 0;
       wantedBy = [ "multi-user.target" ];
       wants = [ "xvfb-browseros.service" ];
       after = [
@@ -194,19 +291,28 @@ in
           "XAUTHORITY=/run/xvfb-browseros/Xauthority"
           "XDG_RUNTIME_DIR=/run/browseros-headless"
         ];
+        ExecStartPre = lib.escapeShellArgs [
+          "${portGuard}/bin/browseros-headless-ports"
+          "${config.users.users.${cfg.user}.home}/.config/browser-claw/.browseros/config.json"
+        ];
         ExecStart = lib.escapeShellArgs (
           [ "${browserPackage}/bin/browseros-neo" ] ++ cfg.extraArgs
         );
+        ExecStartPost = "${waitServer}/bin/browseros-headless-wait-server";
         # 用户从 noVNC 关掉窗口也算正常退出，这里仍要拉起来：
         # 它是 DSH 的浏览器后端，不是一次性的桌面应用。
         Restart = "always";
         RestartSec = 5;
+        # ExecStartPre 最多等 120s 的 TIME-WAIT，ExecStartPost 再等 30s；
+        # 默认的 90s 启动超时会把正在等端口的进程杀掉。
+        TimeoutStartSec = 180;
         TimeoutStopSec = 20;
       };
     };
 
     systemd.services.browseros-vnc = lib.mkIf cfg.vnc.enable {
       description = "x11vnc for headless BrowserOS Neo";
+      startLimitIntervalSec = 0;
       wantedBy = [ "multi-user.target" ];
       wants = [ "xvfb-browseros.service" ];
       after = [ "xvfb-browseros.service" ];
@@ -233,6 +339,7 @@ in
 
     systemd.services.browseros-novnc = lib.mkIf cfg.vnc.enable {
       description = "noVNC for headless BrowserOS Neo";
+      startLimitIntervalSec = 0;
       wantedBy = [ "multi-user.target" ];
       wants = [ "browseros-vnc.service" ];
       after = [ "browseros-vnc.service" ];
