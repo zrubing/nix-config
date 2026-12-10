@@ -38,9 +38,9 @@ in
         # （见 modules/home/hermes）。只给 jojo：extraOptions 同时喂给 hiar，
       # 两个 gateway 会用同一个 bot token 抢同一个 Telegram 更新。
         internal.modules.hermes.enable = true;
-        # 官方容器的 claw-server 0.0.93 没有 request_human_help，help/events
-        # 永远是 v0；需要 Telegram 通知时再启用（见 modules/home/neo-help-notify）。
-        internal.modules.neo-help-notify.enable = false;
+        # BrowserOS Neo 的 help 事件 → Telegram；走 ali ET 到本机的
+        # neo-preview 代理（10.144.200.3:9212），只在确实有待接管请求时发。
+        internal.modules.neo-help-notify.enable = true;
         home.activation.configureMultica = inputs.home-manager.lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         config_file="$HOME/.multica/config.json"
         mkdir -p "$(dirname "$config_file")"
@@ -137,22 +137,22 @@ in
   ${namespace} = {
     user.name = "jojo";
 
-    # 手机/DSH 的浏览器后端：官方 headless 容器（host 网络 -> sib）。
-    # 容器内端口固定 9010/9210/9110，重启换 netns，不会像宿主进程那样漂端口。
-    # DSH 走 127.0.0.1:9010；手机经 ET 的 9212 看 preview、点「接管」进官方 viewer。
+    # 手机/DSH 的浏览器后端：本地构建的 headless 容器（host 网络 -> sib）。
+    # 镜像用桌面包 0.52.1.1 / claw-server 0.0.104（有 request_human_help），
+    # 容器内端口由浏览器的 --browseros-*-port 钉死 9010/9210/9110。
+    # DSH 走 127.0.0.1:9010；手机经 ET 的 9212 看 preview、点「接管」进 noVNC。
     browseros-container = {
       enable = true;
       user = "jojo";
+      dataDir = "/home/jojo/neo-nix-data";
     };
 
     # 只读 preview 代理 + /vnc* 接管入口；上游是容器里的 claw-server
-    # （127.0.0.1:9210）和官方 noVNC（127.0.0.1:6080）。
+    # （127.0.0.1:9210）和 noVNC（127.0.0.1:6080）。
     neo-preview = {
       enable = true;
       listenAddress = "10.144.200.3";
       vnc.enable = true;
-      # 官方镜像的 claw-server 0.0.93 没有 human-help 工具，resolve 是空操作。
-      helpResolve.enable = false;
       extraAfterUnits = [ "podman-neo.service" ];
     };
 

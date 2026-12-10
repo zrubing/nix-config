@@ -1,28 +1,27 @@
-# BrowserOS Neo 的官方 headless 容器。
+# BrowserOS Neo 的 headless 容器（本地构建镜像）。
 #
-# 为什么不是 Nix 包 + Xvfb + x11vnc + noVNC 的手工栈：
-#   · 官方镜像的 entrypoint 已经把 CDP/ claw-server / MCP 端口**钉死**在
-#     9110/9210/9010，并且重启时由 supervisor 只重启 Neo；容器重启则是新
-#     netns，不存在我们在宿主机上遇到的「旧 claw-server + TIME_WAIT 把 9210
-#     漂到 9211」。
-#   · viewer 是官方 noVNC（websockify :6080），openbox 负责最大化与
-#     viewer 驱动的分辨率，手机接管体验比手工 x11vnc + novnc 好。
-#   · 一个 data 目录只跑一个容器；profile/logins/agent 数据都在 /data。
+# 为什么不用官方 ghcr.io/browseros-ai/neo：
+#   官方 latest（0.52.1.2）构建于 2026-11-12，claw-server 停在 0.0.93；
+#   claw-server 官方已经到 0.0.107，0.0.104（2026-11-27）才带
+#   request_human_help/await_human_help。本地 packages/browseros-neo-container
+#   用桌面包 0.52.1.1（claw-server 0.0.104）构建，human-help、Hermes 通知、
+#   preview 的「交还控制」都保留。
+#
+# 容器内：
+#   Xvfb :1 → x11vnc :5900（loopback）→ noVNC :6080
+#   浏览器 → MCP :9010 / CDP :9110 / preview :9210（--browseros-*-port 钉死）
+#   supervisor 只重启浏览器；Xvfb/x11vnc/noVNC 任一退出则容器退出，由
+#   systemd/podman 的 restart policy 拉起。
 #
 # 网络：必须 --network=host。
 #   nova 的浏览器流量走 sib（TUN + nfqueue）。podman 默认 bridge 的转发走
-#   FORWARD，绕开 sib 的 OUTPUT 捕获，浏览器会**静默直连**；而 cilium 的
-#   podEgress 规则只匹配 `iifname "lxc*"`，不覆盖 podman 的 veth。host 网络
-#   让容器的 socket 直接是宿主 OUTPUT，sib 原样接住（实测 google.com 可开）。
+#   FORWARD，绕开 sib 的 OUTPUT 捕获，浏览器会静默直连；cilium 的 podEgress
+#   只匹配 `iifname "lxc*"`，不覆盖 podman 的 veth。host 网络让容器的 socket
+#   直接是宿主 OUTPUT，sib 原样接住（实测 google.com 可开）。
 #
 # 端口暴露：host 网络下 viewer 6080 / MCP 9010 绑 0.0.0.0（都无鉴权），
-# claw-server 9210 绑 127.0.0.1。这里用 nftables 把 6080/9010/9210 在
-# 非 loopback 入向上全部 drop；对外只留 neo-preview 在 ET 地址上的 9212。
-#
-# 与桌面版 0.52.1.1 的差异：官方镜像的 claw-server 是 0.0.93，MCP 工具里
-# 没有 request_human_help/await_human_help（宿主版 0.0.104 有）。官方设计
-# 是让 agent 自己的 harness（DSH）在聊天里向人要登录，viewer 只负责人工
-# 接管；所以 nova 上的 neo-help-notify 停用，preview 页只保留「接管」。
+# preview 9210 绑 127.0.0.1。nftables 把 6080/9010/9210 在非 loopback 入向
+# 全部 drop；对外只留 neo-preview 在 ET 地址上的 9212。
 {
   config,
   lib,
@@ -32,20 +31,28 @@
 }:
 let
   cfg = config.${namespace}.browseros-container;
-
   user = config.users.users.${cfg.user};
   group = config.users.groups.${user.group};
+  imageTag = "browseros-neo-headless:${pkgs.${namespace}.browseros-neo.version}";
 in
 {
   options.${namespace}.browseros-container = with lib; {
-    enable = mkEnableOption "Official BrowserOS Neo headless container";
+    enable = mkEnableOption "BrowserOS Neo headless container";
 
     image = mkOption {
       type = types.str;
-      default = "ghcr.io/browseros-ai/neo@sha256:61d9427a2658b4e676ab3bd68d22d42e1f866c4a40197c185d439bfc5d64775d";
+      default = imageTag;
       description = ''
-        固定到 digest，避免 latest 漂移。升级：podman pull 新 tag，取
-        RepoDigests，改这里后 rebuild。
+        传给 podman run 的镜像 tag，必须与 imageFile 里镜像的 tag 一致。
+      '';
+    };
+
+    imageFile = mkOption {
+      type = types.nullOr types.path;
+      default = pkgs.${namespace}.browseros-neo-container;
+      description = ''
+        本地构建的镜像 tarball；oci-containers 在启动前 podman load。
+        设为 null 可改用 image 指定的外部镜像（例如官方 digest）。
       '';
     };
 
@@ -57,32 +64,22 @@ in
 
     dataDir = mkOption {
       type = types.str;
-      default = "/home/jojo/neo-data";
-      description = "挂到容器 /data 的目录（profile、browserclaw、downloads）。";
+      default = "/home/jojo/neo-nix-data";
+      description = "挂到容器 /data 的目录（profile、browserclaw、downloads、tool-output）。";
     };
 
     screen = mkOption {
       type = types.str;
       default = "1600x1000";
-      description = "Xvnc 初始分辨率（viewer 连上后会跟随标签页大小）。";
-    };
-
-    hostedMode = mkOption {
-      type = types.bool;
-      default = false;
-      description = ''
-        false = BROWSERCLAW_HOSTED_MODE=0（桌面模式：save_skill / 密码保存等）；
-        true = 1（hosted：只给浏览器工具，隐藏 skills）。
-      '';
+      description = "Xvfb 屏幕几何（WxH；容器入口会追加 x24）。";
     };
 
     sandbox = mkOption {
       type = types.bool;
       default = true;
       description = ''
-        true 时传 NEO_SANDBOX=true 并 --security-opt=seccomp=unconfined，
-        让 Chromium 保留 sandbox（实测容器内可用）；false 走镜像默认的
-        --no-sandbox。
+        true：浏览器保留 Chromium sandbox（FHS bwrap + 容器 seccomp=unconfined）。
+        false：给浏览器追加 --no-sandbox，排障用。
       '';
     };
 
@@ -102,21 +99,22 @@ in
     ];
 
     virtualisation.oci-containers.containers.neo = {
-      inherit (cfg) image;
+      inherit (cfg) image imageFile;
       autoStart = true;
       volumes = [ "${cfg.dataDir}:/data" ];
       environment = {
         PUID = toString user.uid;
         PGID = toString group.gid;
         NEO_SCREEN = cfg.screen;
-        NEO_SANDBOX = if cfg.sandbox then "true" else "false";
-        BROWSERCLAW_HOSTED_MODE = if cfg.hostedMode then "1" else "0";
-      };
+      }
+      // lib.optionalAttrs (!cfg.sandbox) { NEO_NO_SANDBOX = "1"; };
       extraOptions = [
         "--network=host"
         "--shm-size=1g"
+        # FHS 包装器（bwrap）要在容器内建 user namespace；默认 seccomp
+        # profile 会把它挡掉。browser sandbox 是否启用由 sandbox 选项决定。
+        "--security-opt=seccomp=unconfined"
       ]
-      ++ lib.optional cfg.sandbox "--security-opt=seccomp=unconfined"
       ++ cfg.extraOptions;
     };
 
