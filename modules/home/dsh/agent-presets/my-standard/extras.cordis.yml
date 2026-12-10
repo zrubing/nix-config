@@ -97,6 +97,16 @@
 - id: tool-ast-grep
   name: './tool-ast-grep.js'
 
+# ── bones（项目级定义索引）──────────────────────────────────────────────────
+# `bones` 工具：一次调用回答「某个函数/类型/模块定义在哪」，覆盖 Rust/Go/C/C++/
+# Java/TS/JS/Python 等 20 来种扩展名，不需要 LSP。与 ast_grep 分工明确：
+# bones 找定义，ast_grep 找结构，rg 找引用。过滤在 shell 里做（grep 链 + sed 截断），
+# 因为 bones 没有 pattern 参数、大仓库的完整输出会先撑爆输出预算；
+# 细节与取舍见 tool-bones.js 头部。二进制由 home profile 提供（PAM PATH 里有
+# /etc/profiles/per-user/<user>/bin），`program` 可配成 store path 覆盖。
+- id: tool-bones
+  name: './tool-bones.js'
+
 # ── pi-blackhole (recall + observational memory + commands) ─────────────────
 # The agent-facing half of pi-blackhole beyond the deterministic compaction:
 # the `recall` tool (session/file search via the imported pi-blackhole core),

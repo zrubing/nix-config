@@ -6,8 +6,11 @@
 // rendered as `(no matches)`, never as a failure marker (>= 2 is a real CLI
 // error). `rewrite` previews the structural replacement as a diff and only
 // writes files with `apply: true` (ast-grep -U). Execution rides the same
-// shell seam as the bash tool (ctx.shell.run), so sandbox policy, trusted
-// shell-env, workdir resolution and timeouts behave identically.
+// shell seam as the bash tool (`ctx.shell.resolve` → `ctx.shell.execute` →
+// `result()`), so sandbox policy, trusted shell-env, workdir resolution and
+// timeouts behave identically. `ShellExecutor` is abstract and exposes no
+// `run()`: resolve fills/caps the spec and execute spawns it. Calling a
+// `ctx.shell.run` that does not exist fails at call time, not load time.
 //
 // The preset row loads this file through a relative specifier (see
 // tool-processes.js): the module travels with the preset, and nix builds the
@@ -29,6 +32,7 @@ import { isAbsolute, resolve } from "node:path";
 import { TOOL_ABORTED, defineTool } from "@deepseek-ai/dsh-tools";
 import { HarnessError } from "@deepseek-ai/dsh-llm";
 import { canonicalPath, sandboxDenialMarker } from "@deepseek-ai/dsh-sandbox";
+import { subprocessSpawnFailure } from "@deepseek-ai/dsh-subprocess";
 
 const name = "tool-ast-grep";
 const inject = ["tools", "shell", "shellEnv"];
@@ -41,6 +45,16 @@ const BIN = "ast-grep";
 /** POSIX single-quote one argv item (the executor runs bash -c). */
 function shQuote(value) {
 	return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Translate a preparation/spawn rejection the way `dsh-tool-bash` does: a
+ * caller-cancelled run rethrows its own abort reason, and any other errno
+ * becomes a `cannot start '<program>'` failure. Without this an ENOENT from a
+ * missing binary surfaces as a bare Node error with no tool context.
+ */
+function launchFailure(error, signal, program) {
+	return signal.aborted && error === signal.reason ? error : subprocessSpawnFailure(error, program);
 }
 
 /** Resolve an explicit workdir against the session cwd (as dsh-tool-bash). */
@@ -203,14 +217,20 @@ function apply(ctx, config = {}) {
 			if (args.globs !== void 0) parts.push("--globs", shQuote(args.globs));
 			if (args.rewrite !== void 0 && args.apply === true) parts.push("-U");
 			parts.push(args.paths !== void 0 ? shQuote(args.paths) : ".");
-			const result = await ctx.shell.run(ctx.shell.resolve({
+			const spec = ctx.shell.resolve({
 				command: parts.join(" "),
 				...workdir !== void 0 ? { workdir } : {},
 				...args.timeoutMs !== void 0 ? { timeoutMs: args.timeoutMs } : {},
 				dshEnv: ctx.shellEnv.collect(exec),
 				...policy !== void 0 ? { sandboxPolicy: policy } : {},
 				signal: exec.signal
-			}));
+			});
+			let result;
+			try {
+				result = await (await ctx.shell.execute(spec)).result();
+			} catch (error) {
+				throw launchFailure(error, exec.signal, BIN);
+			}
 			if (result.aborted) {
 				const error = new HarnessError("tool call aborted", TOOL_ABORTED);
 				error.name = "AbortError";

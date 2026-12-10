@@ -92,6 +92,11 @@ in {
       ]
       ++ lib.optionals cfg.emacsTools.enable [
         pkgs.${namespace}.emacs-lsp-proxy
+
+        # Doom 的 consult-bones（packages/eval-exec/consult-bones）调用的
+        # tree-sitter 定义索引器。装进 profile 后 base name 就叫 bones，
+        # Emacs 里 consult-bones-program 用默认值即可命中 PATH。
+        pkgs.${namespace}.bones
       ]
       ++ lib.optionals cfg.tools.dev.enable [
         conda

@@ -741,6 +741,15 @@ const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
     description = "ast_grep: structural search and preview-rewrite over tree-sitter ASTs through the same shell seam as bash";
   };
 
+  # 项目级定义索引：bones 把整棵树的函数/类型/模块/impl 打成 path:line 记录，
+  # 工具侧用 grep 链做 AND 过滤、head 截断（见 tool-bones.js 头部的取舍说明）。
+  # 与 ast_grep 的分工：这个回答「定义在哪」，ast_grep 回答「哪些代码长得像」。
+  toolBones = mkTool {
+    name = "dsh-tool-bones";
+    file = presetsDir + "/my-minimal/tool-bones.js";
+    description = "bones: project-wide definition index over tree-sitter, mounted by my-standard";
+  };
+
   # 按名字清空 prompt 段 / runtime context（agent scope）。用于把 host 平面注入、
   # 但这份 preset 不需要的贡献盖掉：空文本在渲染时被丢弃，且不依赖任何字面量匹配。
   # 具体清哪些名字由 preset 的 config 决定（见 my-standard 的 extras）。
@@ -917,6 +926,7 @@ const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
     # 说明符"这条对应关系失真。
     standardExtras = {
       "./tool-ast-grep.js" = "dsh-tool-ast-grep";
+      "./tool-bones.js" = "dsh-tool-bones";
       "./dsh-blackhole/lib/index.js" = "@jojo/dsh-blackhole";
       "./dsh-blackhole/lib/compaction.js" = blackholeCompaction;
     };
@@ -1352,6 +1362,7 @@ in
     presets
     toolProcesses
     toolAstGrep
+    toolBones
     toolPiProcess
     toolPromptSuppress
     presetRouterStandard
