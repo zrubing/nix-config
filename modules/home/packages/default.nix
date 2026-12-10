@@ -171,6 +171,9 @@ in {
           feishu
           vscode
           code-cursor
+          # agent 浏览器：Chromium fork，agent 走 MCP 用你的登录态，各自独立 tab group。
+          # 源码 AGPL-3.0，这里用的是官方 AppImage 发布产物（见 packages/browseros-neo）。
+          pkgs.${namespace}.browseros-neo
           wireshark
           pkgs.unstable.localsend
           sioyek

@@ -537,6 +537,51 @@ rec {
         };
       };
     };
+
+    # --------------------------------------- dsh + pi + codex 侧（本机 loopback）
+    # BrowserOS neo 的 agent 接口：浏览器本体（home.packages 的 browseros-neo）
+    # 内置的 BrowserClaw MCP server。浏览器启动后自己监听 9010/mcp，不需要
+    # 另起进程或额外配置。zen14 上是 GUI 实例；nova13 上是 Xvfb 里的 headless
+    # 实例（modules/nixos/browseros-headless），两台各自都是本机第一个实例，
+    # 所以端口都是 9010/9210/9110。
+    #
+    # 端口是实测的，不是猜的（browseros-neo 0.52.1.1 / Chromium 155.0.8318.26）：
+    # 9010 完成 MCP 握手（serverInfo.name = "browseros-neo"，protocolVersion
+    # 接受 2025-06-18），9011 不接受连接，9110 对 /mcp 回 404。启动瞬间 9010 会
+    # 先回 503，几秒后就绪 —— 所以客户端侧"连不上"的第一反应应是重试，不是改端口。
+    #
+    # 实测 9010 绑在 0.0.0.0，不是 127.0.0.1；但服务端对非 loopback 来源直接
+    # reset（allow_remote_in_mcp=false），所以仍按 loopback 端点使用。
+    #
+    # 三视图都写死字面量 url：该端点不校验凭据，没有密钥要过 sops，也就不需要
+    # { env = … } / { sops = … } —— 因此**不会**触发 dshEntry 的 disabled 守卫
+    # （envRefsOf 为空时该行不带 disabled）。
+    #
+    # 依赖一个常驻进程，但不像 godot 那样默认关掉：进程缺席的代价只是 dsh 侧
+    # mcp-client 按退避重连（不拖垮 profile 启动），其余客户端在真正调用工具时
+    # 才报连接错误。
+    #
+    # ⚠️ 浏览器自己也会写这几份客户端配置：它启动时按已识别的客户端做
+    # harness reconciliation，写进去的是**本实例**的端口（第 N 个实例 = 9010+2(N-1)）。
+    # 实测同机第二个实例（9012）把 ~/.claude.json 与
+    # ~/.config/opencode/opencode.json 的 url 改成了 9012，而本文件声明 9010。
+    # 结论：本文件是声明态、rebuild/激活把它写回；进程的改写只是运行时状态，
+    # 不要因此把这里的端口改大——单实例（GUI 或 nova13 上的 headless）永远是 9010。
+    "browseros-neo" = {
+      description = "BrowserOS neo 浏览器 MCP（本体自带的 BrowserClaw，127.0.0.1:9010）";
+      pi = {
+        type = "http";
+        url = "http://127.0.0.1:9010/mcp";
+      };
+      dsh = {
+        transport = "streamable-http";
+        toolLoading = "on-demand";
+        url = "http://127.0.0.1:9010/mcp";
+      };
+      codex = {
+        url = "http://127.0.0.1:9010/mcp";
+      };
+    };
   };
 
   # ── 按需启用的 server（enabled 开关）────────────────────────────────────

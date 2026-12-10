@@ -36,8 +36,14 @@ in
         home.sessionVariables.KUBECONFIG = "/home/jojo/.kube/config-k0s.yml";
         # Hermes Agent：CLI + Telegram gateway，作为 jojo 的 user service
         # （见 modules/home/hermes）。只给 jojo：extraOptions 同时喂给 hiar，
-        # 两个 gateway 会用同一个 bot token 抢同一个 Telegram 更新。
+      # 两个 gateway 会用同一个 bot token 抢同一个 Telegram 更新。
         internal.modules.hermes.enable = true;
+        # BrowserOS Neo 的 help 事件 → Telegram；走 ali ET 到本机的
+        # neo-preview 代理（10.144.200.3:9212），只在确实有待接管请求时发。
+        internal.modules.neo-help-notify.enable = true;
+        # headless 实例的二进制由系统服务按 store 路径引用；装进用户 profile
+        # 只是为了 SSH 上来能直接 `browseros-neo` 排障（同一个派生）。
+        home.packages = [ pkgs.${namespace}.browseros-neo ];
         home.activation.configureMultica = inputs.home-manager.lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         config_file="$HOME/.multica/config.json"
         mkdir -p "$(dirname "$config_file")"
@@ -133,6 +139,23 @@ in
 
   ${namespace} = {
     user.name = "jojo";
+
+    # 手机/DSH 的浏览器后端。nova13 没有桌面，headless Chromium 跑在
+    # Xvfb :99 上；DSH 通过本机 BrowserClaw MCP（127.0.0.1:9010）驱动，
+    # 需要登录/2FA/扫码时手机经 ali ET 打开 preview，点「接管」走 noVNC。
+    browseros-headless = {
+      enable = true;
+      user = "jojo";
+    };
+
+    # 只读 preview 代理 + /vnc* 接管入口；上游是本机的 headless 实例
+    # （claw-server 127.0.0.1:9210、novnc 127.0.0.1:6080）。
+    neo-preview = {
+      enable = true;
+      listenAddress = "10.144.200.3";
+      vnc.enable = true;
+      extraAfterUnits = [ "browseros-headless.service" ];
+    };
 
     # Multica 自托管：podman 容器（backend/web）+ 本机 postgres，固定在本机，
     # 不再依赖集群与 OIDC 凭证。见 modules/nixos/multica-server。

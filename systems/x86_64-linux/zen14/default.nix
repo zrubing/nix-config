@@ -325,6 +325,10 @@ in
     # 用途见 modules/nixos/android-dev：从源码重编手机端客户端（改包名）。
     android-dev.enable = true;
 
+    # BrowserOS Neo 的 preview/headless 实例在 nova13（常开、无桌面，见
+    # nova13/default.nix 与 modules/nixos/browseros-headless）。zen14 的 GUI
+    # 浏览器只给本机 agent 用，不再对外提供 preview 代理。
+
     proxysql = {
       enable = proxysqlEnabled;
       configFile = lib.mkIf proxysqlEnabled config.sops.templates."proxysql.cnf".path;
