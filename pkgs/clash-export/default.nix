@@ -16,7 +16,7 @@
   # 密文所在目录（flake input 的 store 路径）+ 仓库内相对路径
   secretsRoot,
   mihoConfRel,
-  # 节点清单拆两份：meta 明文（不加密，直接读），creds 密文（agenix 解）
+  # 条目清单拆两份：meta 明文（不加密，直接读），creds 密文（agenix 解）
   nodesMetaRel,
   nodesCredsRel,
   relayPasswordRel,
@@ -25,7 +25,7 @@
   mobileExtraRel ? "",
 }:
 
-# 导出一份 Clash 方言的完整配置（含节点凭据），用于交给别的客户端。
+# 导出一份 Clash 方言的完整配置（含明文凭据），用于交给别的客户端。
 #
 # 与 mihomo 运行时用的是同一条渲染管线（mihomo-render）：解析语义只有一份实现，
 # 导出物与机器上跑的东西不会漂移。区别只在最终落点 —— 这里写到指定文件，
@@ -64,14 +64,22 @@ writeShellApplication {
                          仓库里的手机端覆盖只有加密那一份（miho-conf/
                          mobile-extra.yaml.age，自动合并）；仓库内不放明文
                          覆盖文件。
+                         额外代理写在 append-proxies（列表）里，会追加到
+                         base 的 proxies 之后；直接写 proxies 仍是整段覆盖。
+                         TUN 路由例外：remove-tun-route-exclude /
+                         append-tun-route-exclude 分别从 route-exclude-address
+                         删除/追加 CIDR（列表），不会整体覆盖 tun。
+                         exclude-proxy-groups（列表）里的名字会以 ^name$
+                         追加到所有 include-all 组的 exclude-filter，避免只给
+                         指定规则用的条目被地区/自动选择组收去做健康检查。
       -h, --help         显示本帮助
 
     说明:
-      · 节点与地址密文在本地现解，只在临时目录存在；
+      · 配置与地址密文在本地现解，只在临时目录存在；
       · 与机器上运行中的配置同源（同一条渲染管线），不是另写一份；
       · 默认剔掉只对 Linux 主机成立的部分（见下） —— 手机端启动会不兼容；
-      · 移动端模式会剔掉本机 socks5 上游（127.0.0.1:1086/1087/12190-12193）；
-        原生 xhttp/reality 节点来自节点清单，不受影响；--raw 不剔除；
+      · 移动端模式会剔掉只在本机成立的回环上游；
+        其余条目来自内置清单，不受影响；--raw 不剔除；
       · 产物含明文密码，默认 0600。
 
     默认剔除的字段（--raw 保留）:
@@ -134,7 +142,7 @@ writeShellApplication {
       [ -s "$dest" ] || { echo "解密结果为空: $rel" >&2; exit 1; }
     }
 
-    # 五份输入：base 配置、节点 meta（明文）、节点 creds（密文）、中转密码、地址表
+    # 五份输入：base 配置、条目 meta（明文）、条目 creds（密文）、上游凭据、地址表
     decrypt ${mihoConfRel}      "$workdir/base.yaml"
     decrypt ${nodesCredsRel}    "$workdir/nodes-creds.json"
     decrypt ${relayPasswordRel} "$workdir/hy2-password"
@@ -146,7 +154,7 @@ writeShellApplication {
 
     # 渲染（与 mihomo-prepare-config 同一条管线），密码仍是占位符。
     # 移动端固定按“没有 v6 出口”渲染：与本机 miho 在 v6 探测失败时的行为一致，
-    # 先由渲染器把 `-v6` 后缀的备用节点整条摘掉（含 proxy-groups 里的名字）。
+    # 先由渲染器把 `-v6` 后缀的备用条目整条摘掉（含 proxy-groups 里的名字）。
     render_args=(
       --base "$workdir/base.yaml"
       --extra ${extraConfigFile}
@@ -156,7 +164,7 @@ writeShellApplication {
       --addresses "$workdir/addresses.json"
       --out "$workdir/merged.yaml"
     )
-    # 不再按 -v6 后缀剥节点：手机有原生 v6 时，v6 字面量节点（港）是唯一可用的
+    # 不再按 -v6 后缀剥条目：手机有原生 v6 时，v6 字面量条目是唯一可用的
     # 境外出口，剥掉等于把港也退役。手机没有 v6 时它们健康检查不过，url-test /
     # fallback 自然会跳过 —— 代价只是一轮探测超时。
     mihomo-render "''${render_args[@]}"
@@ -249,6 +257,12 @@ writeShellApplication {
       # 加密的手机端私有覆盖（miho-conf/mobile-extra.yaml.age）：rules 前置，
       # 其余键覆盖。放在这里而不是塞进 base，是为了不污染 --raw 产物。
       # 合并语义是浅覆盖，覆盖项不要写嵌套结构（如 dns），否则整段被顶掉。
+      # append-proxies 是例外：追加到 proxies 之后，用来加单个 ET 代理而不
+      # 整段顶掉原有条目。
+      # remove/append-tun-route-exclude 同理：只改 route-exclude 列表，
+      # 避免整体覆盖 tun（里面还有手机端适配的 stack/mtu 等）。
+      # exclude-proxy-groups 把只给指定规则用的条目不收进 include-all 组，
+      # 否则 url-test/地区组会对它做健康检查，显示策略失败。
       mobile_extra_rel="${mobileExtraRel}"
       if [ -n "$mobile_extra_rel" ]; then
         decrypt "$mobile_extra_rel" "$workdir/mobile-secret.yaml"
@@ -258,7 +272,29 @@ writeShellApplication {
           | $extra[0] as $x
           | $cfg
           | .rules = (($x.rules // []) + ($cfg.rules // []))
-          | . + ($x | del(.rules))
+          | .proxies = ((.proxies // []) + ($x["append-proxies"] // []))
+          | .tun."route-exclude-address" = (
+              ((.tun."route-exclude-address" // []) - ($x["remove-tun-route-exclude"] // []))
+              + ($x["append-tun-route-exclude"] // [])
+              | unique
+            )
+          | ($x["exclude-proxy-groups"] // []) as $ex
+          | ."proxy-groups" = ((."proxy-groups" // []) | map(
+              if (.["include-all"] // false) and (($ex | length) > 0) then
+                .["exclude-filter"] = (
+                  [.["exclude-filter"], ($ex | map("^" + . + "$") | join("|"))]
+                  | map(select(. != null and . != ""))
+                  | join("|")
+                )
+              else . end
+            ))
+          | . + ($x | del(
+              .rules,
+              .["append-proxies"],
+              .["remove-tun-route-exclude"],
+              .["append-tun-route-exclude"],
+              .["exclude-proxy-groups"]
+            ))
         ' --slurpfile extra "$workdir/extra.secret.json" \
           "$workdir/mobile.final.json" > "$workdir/mobile.secret.json"
         mv "$workdir/mobile.secret.json" "$workdir/mobile.final.json"
@@ -273,7 +309,29 @@ writeShellApplication {
           | $extra[0] as $x
           | $cfg
           | .rules = (($x.rules // []) + ($cfg.rules // []))
-          | . + ($x | del(.rules))
+          | .proxies = ((.proxies // []) + ($x["append-proxies"] // []))
+          | .tun."route-exclude-address" = (
+              ((.tun."route-exclude-address" // []) - ($x["remove-tun-route-exclude"] // []))
+              + ($x["append-tun-route-exclude"] // [])
+              | unique
+            )
+          | ($x["exclude-proxy-groups"] // []) as $ex
+          | ."proxy-groups" = ((."proxy-groups" // []) | map(
+              if (.["include-all"] // false) and (($ex | length) > 0) then
+                .["exclude-filter"] = (
+                  [.["exclude-filter"], ($ex | map("^" + . + "$") | join("|"))]
+                  | map(select(. != null and . != ""))
+                  | join("|")
+                )
+              else . end
+            ))
+          | . + ($x | del(
+              .rules,
+              .["append-proxies"],
+              .["remove-tun-route-exclude"],
+              .["append-tun-route-exclude"],
+              .["exclude-proxy-groups"]
+            ))
         ' --slurpfile extra "$workdir/extra.$idx.json" \
           "$workdir/mobile.final.json" > "$workdir/mobile.extra.json"
         mv "$workdir/mobile.extra.json" "$workdir/mobile.final.json"
@@ -290,8 +348,8 @@ writeShellApplication {
       {
         printf '已写出: %s\n' "$out"
         # 用 yq 计数：flow style 下的 "name": 与 block style 的 - name: 形式
-        # 不同，用 grep 数会把同一批节点数成两倍或漏掉。
-        printf '代理节点: %s 个\n' "$(yq -r '.proxies | length' "$workdir/final.yaml")"
+        # 不同，用 grep 数会把同一批条目数成两倍或漏掉。
+        printf '代理条目: %s 个\n' "$(yq -r '.proxies | length' "$workdir/final.yaml")"
         printf '代理组  : %s 个\n' "$(yq -r '."proxy-groups" | length' "$workdir/final.yaml")"
         printf '分流规则: %s 条\n' "$(yq -r '.rules | length' "$workdir/final.yaml")"
         printf '适配模式: %s\n' "$([ "$raw" -eq 1 ] && echo '原样（Linux）' || echo '移动端')"
