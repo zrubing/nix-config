@@ -30,7 +30,23 @@ let
 
     cat > $out/bin/xdg-open <<'SHIM'
     #!/usr/bin/bash
-    unset LD_LIBRARY_PATH
+    # 微信自己那串 LD_LIBRARY_PATH 带着它的 glibc 2.44，任何非同源编译的程序一进
+    # 动态链接就报 __pointer_chk_guard / GLIBC_PRIVATE；Qt 那几个变量同理，留着
+    # 会把系统程序硬拽到 xcb（XWayland）上跑。
+    unset LD_LIBRARY_PATH QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_PLUGIN_PATH QML2_IMPORT_PATH
+
+    # xdg-open 的每个分支（gnome3 / gnome / xfce / generic）都是先试 `gio open`；
+    # 沙箱的 /usr/bin 里没有 gio，缺了它只会输出 "no method available"，微信侧
+    # 看到的就是 "fail to open with system app"。
+    export PATH="${lib.getBin pkgs.glib}/bin:$PATH"
+
+    # gio 靠 XDG_DATA_DIRS 找 .desktop；沙箱里 /usr/share/applications 是空的，
+    # 宿主那串值一旦丢失就找不到 writer.desktop / calc.desktop 这些项。
+    case ":$XDG_DATA_DIRS:" in
+      *:/run/current-system/sw/share:*) ;;
+      *) export XDG_DATA_DIRS="/run/current-system/sw/share:$HOME/.nix-profile/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}" ;;
+    esac
+
     exec ${pkgs.xdg-utils}/bin/xdg-open "$@"
     SHIM
 
@@ -48,6 +64,69 @@ let
 
     chmod +x $out/bin/*
   '';
+
+  # 文档默认打开方式：微信 Linux 版没有「文件用系统程序打开」的开关。
+  # 点开聊天里的 docx/xlsx/pptx/pdf，客户端会把文件交给内置的 XFilesOfficeReader：
+  #   libxfile.so（自有 OOXML 解析 + Skia 光栅化）+ xfile_module.node（Node addon），
+  #   页面是 xweb://xfile/XViewer/viewer.html，跑在 RadiumWMPF/runtime/WeChatAppEx 里。
+  # 整条链路在进程内完成，不 exec 任何外部程序 —— PATH 垫片拦不到，xdg-mime 也不参与。
+  #
+  # 客户端只在「这个类型它看不了」时回退到 xdg-open（所以 .et 能直接拉起 WPS；
+  # viewer 的报错页还留了个「其他应用打开」按钮）。让 XFile 目录不可用就能稳定触发
+  # 这条回退：store 只读删不掉，于是改启动器的 bwrap 挂载表，给该目录挂一个空
+  # tmpfs —— 对微信来说等价于目录不存在。
+  #
+  # 要挂空的是**两个**路径，缺一不可（实测过一次只挂前者的失败）：
+  #   /opt/.../files/XFile —— FHS 里的符号链接农场，客户端按 /opt 路径访问时命中；
+  #   <app dir>/XFile     —— 真身。`files/wechat` 本身是指向 store 的符号链接，
+  #                          客户端用 /proc/self/exe 解析出真身所在目录，再拼
+  #                          `../XFile` 直接 mmap libxfile.so，压根不经过 /opt。
+  #                          只挂第一层时，maps 里照样能看到 <store>/XFile/libxfile.so。
+  # 真身路径在构建期从启动器里现算（rootfs 前缀不同版本会变），算不出来就让构建失败。
+  #
+  # 代价：聊天里的文件不再有内嵌预览（docx/xlsx/pptx/pdf 全部走系统默认程序），
+  # 小程序、内置浏览器不受影响。要恢复内嵌预览，把
+  # ${namespace}.programs.wechat.useSystemAppForDocuments 设成 false。
+  # 上游依据：https://gist.github.com/Bubbu0129/081d52810020b4cd58a5245ae4d50b34
+  wechat-launcher-no-xfile =
+    pkgs.runCommand "wechat-uos-launcher-no-xfile"
+      {
+        nativeBuildInputs = [
+          pkgs.coreutils
+          pkgs.gnugrep
+          pkgs.gnused
+        ];
+      }
+      ''
+        install -d $out/bin
+        cp ${pkgs.unstable.wechat-uos}/bin/wechat-uos $out/bin/wechat-uos
+        chmod +x $out/bin/wechat-uos
+
+        # 启动器是 buildFHSEnv 生成的纯文本脚本，这里只动 bwrap 的挂载表。
+        # 上游一改结构就立刻构建失败，不留下「看着加了、其实没挂空」的假象。
+        grep -qF 'x11_args+=(--tmpfs /tmp/.X11-unix)' $out/bin/wechat-uos || {
+          echo "wechat-uos 启动器结构变了：找不到 --tmpfs /tmp/.X11-unix 这一行" >&2
+          exit 1
+        }
+
+        rootfs=$(grep -oE '/nix/store/[a-z0-9]{32}-wechat-uos-[^/]*-fhsenv-rootfs' $out/bin/wechat-uos | head -n1)
+        if [ -z "$rootfs" ]; then
+          echo "wechat-uos 启动器结构变了：找不到 -fhsenv-rootfs 路径" >&2
+          exit 1
+        fi
+        appdir=$(dirname "$(readlink -f "$rootfs/opt/apps/com.tencent.wechat/files/wechat")")
+        if [ ! -d "$appdir/XFile" ]; then
+          echo "XFile 真身目录不存在：$appdir/XFile" >&2
+          exit 1
+        fi
+
+        sed -i \
+          "s|x11_args+=(--tmpfs /tmp/.X11-unix)|x11_args+=(--tmpfs /tmp/.X11-unix --tmpfs /opt/apps/com.tencent.wechat/files/XFile --tmpfs $appdir/XFile)|" \
+          $out/bin/wechat-uos
+      '';
+
+  wechat-launcher =
+    if cfg.useSystemAppForDocuments then wechat-launcher-no-xfile else pkgs.unstable.wechat-uos;
 
   wechat-wrapper = pkgs.writeShellScriptBin "wechat-wrapper" ''
     export QT_QPA_PLATFORM=xcb
@@ -69,14 +148,27 @@ let
     # 而 FHS 的 /usr/bin 里没有 xdg-open/which/dbus-send，所以都会命中垫片。
     export PATH="${host-tools-shim}/bin:$PATH"
 
-    exec ${pkgs.unstable.wechat-uos}/bin/wechat-uos "$@"
+    exec ${wechat-launcher}/bin/wechat-uos "$@"
   '';
 in
 {
-  options.${namespace}.programs.wechat.enable = lib.mkOption {
-    type = lib.types.bool;
-    default = true;
-    description = "Enable WeChat wrapper and desktop entry.";
+  # 两个选项必须写在同一个动态属性下：同一 attrset 里出现两个
+  # `options.${namespace}` 会被 Nix 判成 dynamic attribute 重复定义。
+  options.${namespace}.programs.wechat = {
+    enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Enable WeChat wrapper and desktop entry.";
+    };
+
+    useSystemAppForDocuments = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        隐藏内置文档预览器（XFile），让聊天里的 docx/xlsx/pptx/pdf 交给 XDG 默认程序
+        （本机是 LibreOffice / sioyek）打开。代价是失去聊天内嵌预览。
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
