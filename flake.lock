@@ -840,11 +840,11 @@
     "mysecrets": {
       "flake": false,
       "locked": {
-        "lastModified": 1796781117,
-        "narHash": "sha256-2kdsFrXc7MRrJuhk8hwcYpWjqrMy1HBRblZ3nLAcdPQ=",
+        "lastModified": 1796922785,
+        "narHash": "sha256-cf6XrFbiPH/8qaNpbTGATwoLUIQqDEkvTaZDH6EDYjY=",
         "ref": "main",
-        "rev": "0bdfec857d800736d791bebff7eb594452943383",
-        "revCount": 462,
+        "rev": "1d226eb46bb132da41819713a80a2c47a879d5c4",
+        "revCount": 466,
         "type": "git",
         "url": "ssh://git@github.com/zrubing/nix-secrets.git"
       },
