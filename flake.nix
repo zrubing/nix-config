@@ -148,6 +148,13 @@
       url = "github:Mic92/fast-nix-gc";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # containerd snapshotter：让容器镜像的"层"变成一组 /nix/store 路径，
+    # 由 containerd 直接从 store 挂出来，不与镜像/registry 重复存字节。
+    # 只给 zen14 的 browseros-neo 试水用，podman 不支持自定义 snapshotter。
+    nix-snapshotter = {
+      url = "github:pdtpartners/nix-snapshotter";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     k0s-nix.url = "github:zrubing/k0s-nix/main";
 
     # ⚠️ 不要把 rime 的 .gram 做成 flake input（曾经有过 `rime-3gram`）。
@@ -306,6 +313,8 @@
         overlays = [
           inputs.k0s-nix.overlays.default
           inputs.process-compose.overlays.default
+          # 提供 pkgs.nix-snapshotter.buildImage（层=store 路径的镜像构建器）。
+          inputs.nix-snapshotter.overlays.default
           # cachyosKernels：必须用 pinned 变体。它把内核派生固定在
           # nix-cachyos-kernel 自带的 nixpkgs 上，本仓库 nixpkgs 升版不会改变
           # 内核派生；default 变体用本仓库 nixpkgs，会让内核随 nixpkgs 漂移、
