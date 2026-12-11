@@ -297,6 +297,19 @@ in
 
   config = lib.mkMerge [
     (lib.mkIf cfg.enable {
+      # neo-clip：把宿主剪贴板推进容器里那个 X display 的 CLIPBOARD，之后在
+      # noVNC 窗口里对目标输入框按 Ctrl+V 即可。绕开 noVNC 1.7 剪贴板面板的
+      # 五步流程（点图标 → 打开隐藏面板 → 粘进 textarea → **失焦**触发 change
+      # 事件 → 再点回远端按 Ctrl+V），漏一步就是"粘不进去"。
+      #
+      # 端口在这里注入：使用者不该为了粘一段文本去记 viewerPort 是多少。
+      # 注入的 --port 放在前面，命令行上再给一个 --port 会覆盖它（argparse 取后者）。
+      environment.systemPackages = [
+        (pkgs.writeShellScriptBin "neo-clip" ''
+          exec ${pkgs.${namespace}.browseros-neo-clip}/bin/neo-clip --port ${toString cfg.viewerPort} "$@"
+        '')
+      ];
+
       systemd.services.${containerName} = {
       description = "BrowserOS neo (headless container, MCP 127.0.0.1:${toString cfg.mcpPort}, noVNC 127.0.0.1:${toString cfg.viewerPort})";
 
