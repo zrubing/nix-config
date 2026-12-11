@@ -541,9 +541,11 @@ rec {
     # --------------------------------------- dsh + pi + codex 侧（本机 loopback）
     # BrowserOS neo 的 agent 接口：浏览器本体（home.packages 的 browseros-neo）
     # 内置的 BrowserClaw MCP server。浏览器启动后自己监听 9010/mcp，不需要
-    # 另起进程或额外配置。zen14 上是 GUI 实例；nova13 上是 Xvfb 里的 headless
-    # 实例（modules/nixos/browseros-headless），两台各自都是本机第一个实例，
-    # 所以端口都是 9010/9210/9110。
+    # 另起进程或额外配置。zen14 上是一个 headless 容器常驻
+    # （modules/nixos/browseros-neo-container：containerd + nix-snapshotter，
+    # 屏幕走 127.0.0.1:6080 的 noVNC），本机不再有 GUI 窗口；nova13 上是 podman
+    # 里的同款 headless（modules/nixos/browseros-container）。两台各自都是本机
+    # 第一个实例，所以端口都是 9010/9210/9110。
     #
     # 端口是实测的，不是猜的（browseros-neo 0.52.1.1 / Chromium 155.0.8318.26）：
     # 9010 完成 MCP 握手（serverInfo.name = "browseros-neo"，protocolVersion
@@ -566,7 +568,7 @@ rec {
     # 实测同机第二个实例（9012）把 ~/.claude.json 与
     # ~/.config/opencode/opencode.json 的 url 改成了 9012，而本文件声明 9010。
     # 结论：本文件是声明态、rebuild/激活把它写回；进程的改写只是运行时状态，
-    # 不要因此把这里的端口改大——单实例（GUI 或 nova13 上的 headless）永远是 9010。
+    # 不要因此把这里的端口改大——单实例（zen14 的容器或 nova13 的容器）永远是 9010。
     "browseros-neo" = {
       description = "BrowserOS neo 浏览器 MCP（本体自带的 BrowserClaw，127.0.0.1:9010）";
       pi = {

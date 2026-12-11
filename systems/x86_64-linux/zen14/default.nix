@@ -55,7 +55,14 @@ in
   # 供目标机经 substituter 拉取时验证（trusted-public-keys 已配）。
   nix.settings.secret-key-files = [ "/etc/nix/signing-key.sec" ];
 
-  imports = [ ./hardware.nix ];
+  imports = [
+    ./hardware.nix
+    # nix-snapshotter 的 NixOS 模块（containerd 集成 + 服务定义）。
+    # 只在本机试验：它让容器镜像的"层"变成一组 /nix/store 路径，由 containerd
+    # 直接从 store 挂出来。podman 不支持自定义 snapshotter，所以与现有
+    # browseros-container / multica 那套 podman 无关，互不影响。
+    inputs.nix-snapshotter.nixosModules.default
+  ];
 
   system.stateVersion = "25.11";
 
@@ -325,9 +332,17 @@ in
     # 用途见 modules/nixos/android-dev：从源码重编手机端客户端（改包名）。
     android-dev.enable = true;
 
-    # BrowserOS Neo 的 preview/headless 实例在 nova13（常开、无桌面，见
-    # nova13/default.nix 与 modules/nixos/browseros-headless）。zen14 的 GUI
-    # 浏览器只给本机 agent 用，不再对外提供 preview 代理。
+    # BrowserOS Neo 在两台机器上都是 headless：zen14 跑 nix-snapshotter 容器
+    # （modules/nixos/browseros-neo-container），nova13 跑 podman 容器
+    # （modules/nixos/browseros-container）。两台都只服务本机 agent，
+    # zen14 不对外提供 preview 代理。
+    #
+    # 容器需要的 containerd + nix-snapshotter 在下方 nix-snapshotter 那段开。
+    browseros-neo-container = {
+      enable = true;
+      user = "jojo";
+      dataDir = "/var/lib/browseros-neo";
+    };
 
     proxysql = {
       enable = proxysqlEnabled;
@@ -500,6 +515,12 @@ in
         # devpackages.infra.enable = lib.mkForce false;
         # devpackages.languageServers.enable = lib.mkForce false;
         modules.packages.tools.ai.llmAgents.enable = true;
+
+        # neo 不再以宿主 GUI 进程常驻：它改成 headless 容器，由下方的
+        # internal.browseros-neo-container 块负责。两者互斥——都要
+        # 127.0.0.1:9010，且 GUI 版会在桌面上弹一个 Chromium 窗口。
+        # 模块本身保留：没有容器运行时的主机可以一键切回这条路。
+        browseros-neo.enable = false;
       };
     };
 
@@ -549,6 +570,9 @@ in
     config.services.k0s.package
     pkgs.grafana-loki
     pkgs.aliyun-cli
+    # containerd 的 CLI：nix-snapshotter 镜像只能用 nerdctl 跑（podman 不认识
+    # 自定义 snapshotter）。见上方 nix-snapshotter 试验块的注释。
+    pkgs.nerdctl
     # Thunar 解压后端：file-roller 自带 thunar-archive-plugin 可识别的 .tap 包装
     pkgs.file-roller
 
@@ -646,6 +670,25 @@ in
     [plugins."io.containerd.cri.v1.images".registry.configs."registry-sg-upstream.registry.svc.cluster.local:5000".tls]
       insecure_skip_verify = true
   '';
+
+  # ── nix-snapshotter 试验：容器层 = /nix/store 路径 ──────────────────────
+  # 目的：browseros-neo 的镜像不复制任何字节（实测镜像 33792 B，只有清单），
+  # containerd 用 nix-snapshotter 把 closure 里的 store path 直接挂成层。
+  #
+  # 与 k0s 的关系：k0sworker 用自己的 containerd（/run/k0s/containerd.sock、
+  # /var/lib/k0s），系统 containerd 用 /run/containerd/containerd.sock、
+  # /var/lib/containerd，两者路径不重叠，已核对。
+  #
+  # 回滚：把下方 browseros-neo-container 换成 home 侧的
+  # browseros-neo.enable = true（GUI 进程），再删这个块 + imports 里那行
+  # nix-snapshotter。
+  virtualisation.containerd = {
+    enable = true;
+    nixSnapshotterIntegration = true;
+  };
+  services.nix-snapshotter.enable = true;
+  # nerdctl 加到下面的 environment.systemPackages（见 `pkgs.nerdctl` 那行）。
+  # 消费方是上方 internal 块里的 browseros-neo-container。
 
   # `k0s` 只被 k0sworker.service 以 store 路径引用，不进系统 profile，
   # 所以 `sudo k0s status` 会报 command not found。补进 PATH，省掉手抄 store 路径。
