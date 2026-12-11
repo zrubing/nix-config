@@ -61,6 +61,28 @@ in
       fi
     '';
 
+    # DOOMDIR（~/.doom.d）是独立 git 仓库，故意不接 flake input：它属于高频
+    # 迭代的开发对象，钉 rev 会把「改完 eval-buffer 立即生效」变成
+    # commit → push → flake update → switch。nix 只负责新机器上的首次播种，
+    # 已有 checkout（哪怕带未提交改动）一律不碰，之后仍走普通 git。
+    #
+    # 目标必须是 ~/.doom.d，不能改成 $XDG_CONFIG_HOME/doom：Doom 的
+    # `doom-user-dir' 优先取 ~/.config/doom，后者一旦存在就会盖掉现有
+    # ~/.doom.d，导致本机突然读一份陈旧配置。
+    #
+    # clone 只拿到配置源；新机器上仍需手动跑一次 `doom sync` 生成
+    # straight 依赖与 .local/etc/@/init.<emacs-version>.el。
+    home.activation.installDoomUserConfig = hm.dag.entryAfter [ "writeBoundary" ] ''
+      doomdir="${config.home.homeDirectory}/.doom.d"
+      if [ -e "$doomdir/.git" ]; then
+        :
+      elif [ -d "$doomdir" ] && [ -n "$(${pkgs.coreutils}/bin/ls -A "$doomdir")" ]; then
+        echo "doom: $doomdir 已存在且非空但不是 git 仓库，跳过 clone" >&2
+      else
+        ${pkgs.git}/bin/git clone https://github.com/zrubing/.doom.d.git "$doomdir"
+      fi
+    '';
+
     home.file."${librime-emacs-dir}/librime-emacs.so".source =
       "${pkgs.${namespace}.emacs-rime}/lib/librime-emacs.so";
     home.file.".emacs-profiles.el".text = ''
