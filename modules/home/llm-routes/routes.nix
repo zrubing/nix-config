@@ -14,15 +14,23 @@
 let
   # pi-ai 与 dsh-llm-pi-ai 共用的思考档枚举。两侧渲染器都按它过滤。
   thinkingLevels = [ "off" "minimal" "low" "medium" "high" "xhigh" "max" ];
-  # openai-completions 的 compat 键集（两侧 compat 类型的交集）。
+  # compat 键集：openai-completions 的全部键 + openai-responses 用到的键
+  # （promptCacheKeyMode / supportsMaxOutputTokens / 延迟工具声明，见 pi-ai 的
+  # RESPONSES_COMPAT_GATE）。白名单只防手写 typo，因此不按 api 分表 ——
+  # dsh 的 provider 级与模型级两个 emitter 都拿它过滤，按 api 拆表会把
+  # 「这条 route 用哪种协议」的事实复制到 emitter 里。
   compatKeys = [
     "thinkingFormat"
     "supportsReasoningEffort"
     "supportsDeveloperRole"
     "supportsStore"
+    "supportsMidConvoSystemMessages"
+    "supportsAdditionalTools"
     "maxTokensField"
     "requiresReasoningContentOnAssistantMessages"
     "chatTemplateKwargs"
+    "promptCacheKeyMode"
+    "supportsMaxOutputTokens"
   ];
   thinkingFormats = [
     "openai"
@@ -62,6 +70,20 @@ let
     # dsh 规则：wire 值必须是非空字符串，仅 off 允许留空（null）
     assert lib.assertMsg (lib.all (l: efforts.${l} != null || l == "off") (builtins.attrNames efforts))
       "llm-routes: ${route}/${m.id} 有非 off 的 reasoning 档留空";
+    # 压缩阈值是两侧（dsh 的 compaction-basic / hermes 的 compression）共用的
+    # 绝对 token 数；比率在各自 emitter 里换算。越界/非整数在加载期就报，
+    # 因为 dsh 那边 retain >= threshold 会让整根 compaction 纤维加载失败。
+    assert lib.assertMsg (!(m ? compactionThresholdTokens)
+      || (builtins.isInt m.compactionThresholdTokens
+        && m.compactionThresholdTokens > 0
+        && m.compactionThresholdTokens < m.contextWindow))
+      "llm-routes: ${route}/${m.id} 的 compactionThresholdTokens 必须是 (0, contextWindow) 内的整数";
+    assert lib.assertMsg (!(m ? compactionRetainTokens)
+      || (builtins.isInt m.compactionRetainTokens
+        && m ? compactionThresholdTokens
+        && m.compactionRetainTokens > 0
+        && m.compactionRetainTokens < m.compactionThresholdTokens))
+      "llm-routes: ${route}/${m.id} 的 compactionRetainTokens 必须是 (0, compactionThresholdTokens) 内的整数";
     m;
 
   validate = route: models: lib.map (validateModel route) models;
@@ -249,6 +271,15 @@ let
       compat = openaiCompat // {
         maxTokensField = "max_completion_tokens";
       };
+      # 提前压缩的阈值（绝对 token）。两侧共用的单一事实源：
+      #   dsh 的 compaction-basic 只吃比率 → emitter 换算 thresholdTokens / contextWindow
+      #   hermes 的 compression.model_thresholds 同样只吃比率
+      # 动机：1.05M 窗口配默认 0.8 阈值要长到 840k 才压，那一段的单次请求成本与
+      # 尾延迟都失控；封在 250k 等于给单次输入成本设上限。
+      # retainTokens 必须显式给：默认 retainRatio 0.16 在 1.05M 窗口上留 157k 尾巴，
+      # 压到 250k 后只剩约 93k 生长空间，会连着触发压缩。
+      compactionThresholdTokens = 250000;
+      compactionRetainTokens = 40000;
       cost = {
         input = 8;
         output = 40;
@@ -370,10 +401,16 @@ in
   # 的差别只剩模型清单：
   #
   # 非 catalog 路由：pi-ai 没有这些 id 的内置条目，能力元数据只能在这里声明。
-  # 模型集合是**字面清单**而不是锁文件：本轮只要这五个 id（网关里还有
+  # 模型集合是**字面清单**而不是锁文件：本轮只要这四个 id（网关里还有
   # gemini-4-argon、gemini-3.x、gpt-*、qwen*、kimi-* 等）。要跟随网关清单时再迁到
   # models.lock.json，并补一条 autosync 描述符（见 pkgs/dsh-local 的
   # deepseek-relay 行）—— 那一步会给每条新 id 触发「缺元数据」的求值报错。
+  #
+  # gpt-6.3-astra 不在本表：它走 relayResponses（openai-responses）。dsh 的
+  # provider schema 只有 provider 级 `api`（modelFields 里没有 api/baseURL），
+  # 一条 route 只能是一种协议，而本表另外四个模型（gemini / claude ×2 / minimax）
+  # 的 capabilities 是按 chat 探测的 —— 所以协议拆分只能靠拆 route，不能让
+  # 单个模型例外。
   relay = {
     name = "relay";
     displayName = "Relay";
@@ -404,10 +441,69 @@ in
       (relayModelMeta."minimax-m4" // {
         id = "minimax-m4";
       })
-      (relayModelMeta."gpt-6.3-astra" // {
+    ];
+  };
+
+  # relay 的 Responses 变体：同一网关、同一把 key、同一个模型，只换协议。
+  #
+  # 为什么需要它：GPT-6.2 起 Responses API 把顶层 instructions 渲染到 input 之后，
+  # 落在缓存断点之外 —— 那些 token 既不写缓存也不读缓存（OpenAI 文档的
+  # keep-prefix-unchanged 一节，多个 harness 已复现）。pi-ai 的 openai-responses
+  # 适配器根本不发 instructions 字段：system 走 input 里的 developer 项。而走
+  # chat/completions 时「system → instructions」的搬运发生在网关侧，客户端无法
+  # 干预，这就是同一网关下 relay 的 astra 命中不了缓存、relay-responses 能的原因。
+  #
+  # 模型级 compat 必须清空：relayModelMeta 里的 thinkingFormat / maxTokensField /
+  # supportsReasoningEffort 都是 openai-completions 专有键，responses 侧会被
+  # RESPONSES_COMPAT_GATE 丢弃或直接 400。provider 级只留门里 offer 的键。
+  #
+  # 延迟工具声明（2026-12-14 实测）：MCP 中途加载的工具改成 input 里的
+  # `additional_tools` 项，顶层 tools 数组不再随 load_tools 变化 —— 工具声明
+  # 位于 prompt 最前，改数组会让整段前缀缓存失效。dsh 侧只有看到
+  # supportsMidConvoSystemMessages 才会把 system prompt / 工具增量记进
+  # transcript（toolUpdate=addition-only、systemPromptUpdate=in-history），
+  # 再配合 supportsAdditionalTools 让 pi-ai 渲染 additional_tools。
+  # 网关实测：该 item 与中途 developer 消息都 200，模型能调用加载的工具；
+  # 追加用户消息后 cached_tokens=1280，中途加工具只丢一次、下一轮恢复命中。
+  #
+  # 本路由是 gpt-6.3-astra 的**唯一**声明：relay 里那份已删除，选择器不再出现
+  # 两条同名模型。代价是 chat 协议下没有 astra —— 要回退就把 relay 的 models
+  # 里补回 `(relayModelMeta."gpt-6.3-astra" // { id = "gpt-6.3-astra"; })`。
+  relayResponses = {
+    name = "relay-responses";
+    displayName = "Relay (Responses)";
+    api = "openai-responses";
+    apiKeyEnv = "RELAY_API_KEY";
+    baseURLEnv = "DEEPSEEK_RELAY_BASE_URL";
+    # 网关不一定实现 Responses 的 websocket 续传（pi-ai 的 transport: auto 会先试
+    # websocket-cached）；sse 是唯一有实测保证的传输。
+    transport = "sse";
+    compat = {
+      promptCacheKeyMode = "enabled";
+      supportsMaxOutputTokens = true;
+      supportsMidConvoSystemMessages = true;
+      supportsAdditionalTools = true;
+    };
+    reasoning = "xhigh";
+    models = validate "relay-responses" [
+      ((builtins.removeAttrs relayModelMeta."gpt-6.3-astra" [ "compat" ]) // {
         id = "gpt-6.3-astra";
+        # 两个 provider 下是同一个模型 id，元数据也同一份 —— 名字必须在这里分开，
+        # 否则模型选择器里出现两条一模一样的 "GPT-6.3 Astra"，只能靠 provider 名
+        # （Relay vs Relay (Responses)）去猜哪条走 Responses。
+        name = "GPT-6.3 Astra (Responses)";
       })
     ];
   };
+
+  # 压缩阈值的比率口径：dsh 的 compaction-basic 与 hermes 的 compression 都只吃
+  # 「占窗口的比例」（dsh: thresholdTokens = floor(min(ctx × ratio, ctx − maxTokens
+  # − headroom))；hermes: trigger = ratio × 模型窗口）。绝对值在模型元数据里声明
+  # 一次，两侧都从这里取，避免各算各的、改一处漏一处。
+  #
+  # `* 1.0` 不能省：nix 的 `/` 对两个整数是整除（250000 / 1050000 == 0）。
+  compactionRatios = lib.mapAttrs
+    (_: m: m.compactionThresholdTokens * 1.0 / m.contextWindow)
+    (lib.filterAttrs (_: m: m ? compactionThresholdTokens) relayModelMeta);
 
 }

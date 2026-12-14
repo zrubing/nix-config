@@ -742,6 +742,10 @@ let
   deepseekRelayRoute = llmRoutes.deepseekRelay;
   # relay：同一网关、另一把按模型授权的令牌（gemini + claude 三家共用）
   relayRoute = llmRoutes.relay;
+  # relay 的 Responses 变体：同网关同 key，只把 gpt-6.3-astra 换成
+  # openai-responses（system 进 input 的 developer 项，而不是顶层 instructions）。
+  # 动机见 routes.nix 的 relayResponses 注释。
+  relayResponsesRoute = llmRoutes.relayResponses;
   # nvidia-nim adapter 与本文件的 emitter 共用同一套级别枚举
   inherit (llmRoutes) thinkingLevels;
 
@@ -1212,6 +1216,21 @@ let
           reasoning: ${relayRoute.reasoning}
           models:
   ${routeModelsYaml relayRoute}
+        # relay-responses：同一网关、同一把 key，只把 gpt-6.3-astra 走 Responses。
+        # 为什么协议是修缓存的那个变量：chat 路径下「system → 顶层 instructions」
+        # 的搬运发生在网关侧；responses 路径由 pi-ai 直接把 system 放进 input 的
+        # developer 项，落在 GPT-6.2+ 仍然会缓存的位置。
+        # transport 钉 sse：pi-ai 的 auto 会先试 websocket 续传，网关不一定实现。
+        relay-responses:
+          apiKeyEnv: ${relayResponsesRoute.apiKeyEnv}
+          displayName: ${relayResponsesRoute.displayName}
+          api: ${relayResponsesRoute.api}
+          baseURL: "${relayBaseUrlPlaceholder}"
+          transport: ${relayResponsesRoute.transport}
+  ${routeCompatYaml relayResponsesRoute}
+          reasoning: ${relayResponsesRoute.reasoning}
+          models:
+  ${routeModelsYaml relayResponsesRoute}
         # opencode-go 是 pi-ai 内置 catalog 路由（OpenCode Go 网关，
         # 含 deepseek-v4-pro/flash、glm-5.2、kimi-k3、qwen3.7 等模型），
         # 认证环境变量 OPENCODE_API_KEY 与 jojo home 注入一致。
@@ -1336,6 +1355,47 @@ let
               contextWindow: 272000
   '';
 
+  # 压缩策略行（compaction-basic）。阈值本身声明在 routes.nix 的模型元数据里，
+  # 这里只把「哪些 route 的哪些模型」映射成 dsh 的 provider/model 二元组 + 比率。
+  #
+  # 落在 bundle 层而不是 profile 层：不含端点，对三个 profile 都成立；profile 层
+  # 那份只该装 baseURL 派生的东西（见下面两条产物的分工）。
+  #
+  # 注意 patch 行是**整体替换 config**（本文件 65-68 行的实测结论），所以这行
+  # 必须自带完整策略。上游 compaction-basic 行当前没有 config，未声明的键由
+  # schema 默认补（thresholdRatio 0.8 / retainRatio 0.16 / headroomTokens 65536）；
+  # 上游将来若补了 config，这里会覆盖它 —— 届时把需要的键显式抄进来。
+  compactionTargets = [
+    { provider = "deepseek-relay"; route = deepseekRelayRoute; }
+    { provider = "relay"; route = relayRoute; }
+    { provider = "relay-responses"; route = relayResponsesRoute; }
+  ];
+  compactionPolicies = lib.concatMap (
+    target:
+    lib.concatMap (
+      m:
+      lib.optional (m ? compactionThresholdTokens) {
+        provider = target.provider;
+        model = m.id;
+        # `* 1.0` 不能省：nix 的 `/` 对两个整数是整除。
+        thresholdRatio = m.compactionThresholdTokens * 1.0 / m.contextWindow;
+        # 没有显式 retain 时取阈值的 1/6（250k → ~41.7k）。默认 retainRatio 0.16
+        # 在 1.05M 窗口上会留出与阈值同量级的尾巴，压缩后立刻再触发。
+        retainTokens = m.compactionRetainTokens or (m.compactionThresholdTokens / 6);
+      }
+    ) target.route.models
+  ) compactionTargets;
+  # 空策略时不产出这一行：多一个空 modelPolicies 的 compaction-basic 行只会
+  # 让人误以为哪里配了东西。
+  compactionRows = pkgs.writeText "dsh-compaction-rows.json" (
+    builtins.toJSON (
+      lib.optional (compactionPolicies != [ ]) {
+        id = "compaction-basic";
+        config.modelPolicies = compactionPolicies;
+      }
+    )
+  );
+
   # bundle 层那份：整表减去所有 baseURL 仍是运行期占位符的路由（目前三条：
   # deepseek-relay / relay / openai）。判据是占位符本身而不是
   # 路由名清单：新增一条同网关路由时只改上面的 provider 表，这里自动跟随。
@@ -1346,10 +1406,11 @@ let
   bundleProviders = pkgs.runCommand "dsh-llm-pi-ai-providers-bundle.yml" {
     nativeBuildInputs = [ pkgs.yq-go ];
   } ''
-    SRC=${llmPiAiProvidersFull} PH=${relayBaseUrlPlaceholder} yq -n '
+    SRC=${llmPiAiProvidersFull} PH=${relayBaseUrlPlaceholder} ROWS=${compactionRows} yq -n '
       load(strenv(SRC)).providers as $p
       | [ { "id": "llm-pi-ai", "config": { "providers": ($p | with_entries(select(.value.baseURL != strenv(PH)))) } } ]
-    ' > $out
+        + load(strenv(ROWS))
+    ' | yq -P > $out
   '';
 
   # profile 层那份：整表（含占位符），外面套成一行 patch。

@@ -261,11 +261,11 @@
         "systems": "systems_4"
       },
       "locked": {
-        "lastModified": 1796557856,
-        "narHash": "sha256-gUwRFPehyoG5Pn4VG7y0ek386EQ0GGZ3R2QVDkA414c=",
+        "lastModified": 1797183503,
+        "narHash": "sha256-D4sPQ2K+Y8/lFHyv3s1hgj+b9ZecE+ywP9dNw6nhdAE=",
         "owner": "Moraxyc",
         "repo": "deepseek-harness.nix",
-        "rev": "321d7562d89983546c54284629753287f2b7a8ad",
+        "rev": "31038781bb96da925a7472564bd2d022f0f10329",
         "type": "github"
       },
       "original": {
@@ -1299,11 +1299,11 @@
     },
     "nixpkgs_4": {
       "locked": {
-        "lastModified": 1796090349,
-        "narHash": "sha256-5srci57zsJ5GoJXaLjCpxTUI/D8FJTt+uDCcC4gMcC0=",
+        "lastModified": 1796122893,
+        "narHash": "sha256-yWdn0ZJynCd2MH6Phnh4CBRNBgvkEQt07eGAvPh0yQ8=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "478c8314389ef60a6286b825d8ab363ab62f73bd",
+        "rev": "0239e8531fa85b5e6c75eb4bac462c20a9aae230",
         "type": "github"
       },
       "original": {

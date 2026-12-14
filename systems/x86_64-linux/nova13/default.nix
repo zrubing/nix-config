@@ -42,6 +42,10 @@ in
         # low..max 五档 reasoning、8/40 USD 每 1M）仍留在路由清单里，运行期 `/model`
         # 可临时切过去；`hermes-config` 重启会回到这里。
         internal.modules.hermes.model = "deepseek-relay/deepseek-flash";
+        # config.yaml 是 hermes 会写回的运行时状态（/model、设置页），声明值只能
+        # 靠幂等 merge 维持。enforce：15 分钟一次的 timer 把声明键写回，运行期
+        # `/model` 切换最多存活一个周期。想先只看不改就改成 "report"。
+        internal.modules.hermes.manageConfig = "enforce";
         # BrowserOS Neo 的 help 事件 → Telegram；走 ali ET 到本机的
         # neo-preview 代理（10.144.200.3:9212），只在确实有待接管请求时发。
         internal.modules.neo-help-notify.enable = true;

@@ -67,25 +67,27 @@ let
   # ── installation 本地补丁 ───────────────────────────────────────────────
   #
   # 为什么改编译产物而不是源码：上游 dsh-workspace 从源码构建整个 monorepo，打源码
-  # 补丁意味着放弃 cachix 缓存（本地实测 76 个 derivation 需重建）。本仓库只要改一行
-  # 归因判定，那行在编译产物里可精确定位，所以走 post-processing（秒级）。
+  # 补丁意味着放弃 cachix 缓存（本地实测 76 个 derivation 需重建）。本仓库只改两处
+  # 归因判定（注入 scope + 把 exclusive 的 run 包一层），那两处都能在编译产物里
+  # 精确定位，所以走 post-processing（秒级）。
   # 代价是对上游改写敏感，因此全部用 `--replace-fail`：上游一改这行，构建立刻失败
   # 而不是静默退回旧行为。
   #
-  # 补丁：dsh-config-editor 的 edit —— 整轮写入跑在编辑器自己的 async scope 里。
-  #   上游 = `edit` 的 `run` 闭包在调用者的 async 上下文里执行，而它做的事全是 dsh
-  #          自己的引导工作：`reconcileProfilePatches(root, …)`（末句是
-  #          `ctx.emit("app-boot/config-reload")`，app-boot:3507）、root include 的
-  #          `entry.update(...)`（即守卫里的 `root.fiber.update`）、loader 等待。
+  # 补丁：dsh-config-editor 的写回 —— 整轮写入跑在编辑器自己的 async scope 里。
+  #   上游 = `exclusive(run)` 里的 `run` 闭包在调用者的 async 上下文里执行（edit /
+  #          editRow / insert / remove 各自把整段写回当闭包传进去），而它做的事全是
+  #          dsh 自己的引导工作：进门先 reconcile（`reconcileProfilePatches(root, …)`，
+  #          末句是 `ctx.emit("app-boot/config-reload")`，见 app-boot 的
+  #          `src/index.ts`）、root include 的 `entry.update(...)`（即守卫里的
+  #          `root.fiber.update`）、loader 等待。
   #          dsh-tui 会全局改写 `Fiber.prototype._execute`，把插件回调的**每一个
   #          异步延续**都打上 activation token（host-access.js 自注："Carry an
   #          activation token through every async continuation created by a Cordis
   #          plugin callback"），并守卫组合根的 events.emit / fiber.* 等方法。
   #          于是宿主插件发起的 settings 写入必定撞上
   #            dsh-tui: root.events.emit is unavailable from a plugin activation
-  #          （2026-09-29 实测：`edit` 进门第一件事就是
-  #          `reconcileProfilePatches(root, beforePatches)`，连无变化的对账都过不去），
-  #          随后被 edit 的 catch 写回 before → 一个字节都不落盘
+  #          （2026-09-29 实测；0.3.0-rc.1 同构 —— 进门先 reconcile，连无变化的对账
+  #          都过不去），写回随后被失败分支恢复成 before → 一个字节都不落盘
   #          （`~/.dsh/profiles/nix-dsh-tui/cordis.patch.yml` 停在 17 字节模板）。
   #   本地 = 这轮写入是宿主在替调用者改配置，不是调用者在驱动组合根，所以整轮跑在
   #          config-editor 自己的 AsyncResource scope 里，继承来的归因随之消失。
@@ -161,6 +163,14 @@ let
 
         # 注入的 JS 续行一律顶格写：nix 缩进字符串的公共缩进由**最短**缩进行决定，
         # 而替换串首行紧跟引号（缩进为 0），所以续行写多少就原样进文件。
+        #
+        # 为什么不用 dsh-tui 的 `outsideActivation`（host-access.js:358 的
+        # `activationStorage.exit`）：那要 import dsh-tui 的内部路径，而
+        # config-editor 在 installation 里、web/headless profile 也都加载它 ——
+        # 那些 profile 根本没装 dsh-tui。AsyncResource 只依赖 node:async_hooks：
+        # 模块求值期构造，那时上下文里没有 activation 的 store，于是
+        # runInAsyncScope 把整段写回放进一个没有归因的 frame（Node 24 的
+        # AsyncContextFrame 语义：store 为 undefined，且跨 await 保持）。
         substituteInPlace "$ce" \
           --replace-fail \
           'import { withFileLock, writeFileAtomic } from "@deepseek-ai/dsh-atomic-write";' \
@@ -173,16 +183,25 @@ import { withFileLock, writeFileAtomic } from "@deepseek-ai/dsh-atomic-write";
 // 见 pkgs/dsh-local/default.nix 的 installation 本地补丁。
 const DSH_CONFIG_EDIT_SCOPE = new AsyncResource("dsh-config-edit");'
 
-        # 0.2.3-alpha.4 起 `exclusive()` 不再直接把 `run` 交给 hmr：它先建
-        # `locked`（先拿文件锁、再跑 `run`），再把 `locked` 交给 `hmr.runExclusive`。
-        # 所以 scope 要包在**交给 withFileLock 的那个回调**上 —— 那是每次写配置的
-        # 唯一入口（editRow/insert/remove 全部走 exclusive）。
-        # 锚这一行而不是锚 `locked()` / `hmr.runExclusive(locked)` 的三元表达式：
-        # 后者是排布细节（0.2.3-alpha.4 刚改过一次），前者是「锁内执行 run」的语义。
+        # 锚 `exclusive` 的签名，不锚锁的调用点（0.3.0-rc.1 改写）。
+        # 0.2.3-alpha.4 是「`locked` 里一层文件锁 → 交给 hmr.runExclusive」，
+        # 0.3.0-rc.1 又在 `locked` 里套了第二层：profile 的 package.json 在外、
+        # home patch（$DSH_HOME/cordis.patch.yml，所有 profile 共享）在内，
+        # `run` 成了**最里层** withFileLock 的回调（src/index.ts:258-262）。
+        # 于是「把 scope 包在交给 withFileLock 的那个回调上」这条锚点在两个版本里
+        # 指向两行不同的代码 —— 锁层次正是上游会改的东西，不该拿来当锚。
+        #
+        # 改成：参数改名 callerRun，方法体开头把 `run` 重定义成「在自己的 async
+        # scope 里跑 callerRun」的包装。edit / editRow / insert / remove 交给
+        # exclusive 的闭包就是整段写回（reconcile → commit → 复验），所以这一层
+        # 包装覆盖整轮写入，与锁层次、与 run 在方法里的出现位置全部解耦。语义是
+        # 「exclusive 调度执行的每一段写回都在编辑器自己的 scope 里」。
         substituteInPlace "$ce" \
           --replace-fail \
-          'await withFileLock(join(this.ownerContext.profileContext.dir, "package.json"), run);' \
-          'await withFileLock(join(this.ownerContext.profileContext.dir, "package.json"), () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(run));'
+          'async exclusive(run) {' \
+          'async exclusive(callerRun) {
+// 注入行顶格写：nix 缩进字符串的公共缩进取**最短**缩进行（见上）。
+const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
 
         # 语法自检：注入的 import / const 一旦位置不对，这里立刻失败，
         # 而不是等运行期在启动路径上抛 SyntaxError。

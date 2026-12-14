@@ -41,6 +41,15 @@ let
   # progressToken 的调用）驱动一条可编辑气泡，会话 turn/end 时用 deliver_wake 把最终
   # 文本注入会话；完成消息本身是一次推送，不依赖模型再问一次。
   #
+  # 批量调用还有一层，2026-12-14 定位：模型的 `tool_call` 桥把多个工具打进一次调用时，
+  # dispatch_connector_batch 逐条走 model_tools.handle_function_call，而那条路径不发
+  # 任何进度回调——网关只看得到 wrapper `tool_call`，看不到内层的
+  # dsh_continue_session。于是补丁里 dsh_watch 同时拆开 `calls[]`：按内层条目的
+  # sessionId 起 watcher、按 `wait` 决定要不要 wake，tool.completed 再从批量结果
+  # `{results:[...]}` 里认领 `status: "started"` 的条目（dsh_run_prompt 的 sessionId
+  # 只在那里出现）。没有这一步时，批量里的 continue 完全没有气泡：实测该机器最近
+  # 400 条助手消息里 67 次走桥、0 次直接调用 dsh_*，46 次 continue 只留下 4 个 watcher。
+  #
   # 气泡属于**会话**而不是某一次调用，所以两条路径都要接：
   #   * `wait=false` 的调用在返回后按结果里的 sessionId 起 watcher（run_prompt 只有那时
   #     才知道 id），完成时推 wake；
@@ -81,6 +90,16 @@ let
     (throw "hermes: ${providerName} 下没有模型 '${modelId}'；可用：${lib.concatStringsSep ", " (map (m: m.id) selectedRoute.models)}")
     selectedRoute.models;
 
+  # hermes-config 与漂移检测共用同一组环境：两边必须渲染出同一份期望值，
+  # 否则 --check 会把自己那点配置差异报成 drift。
+  configEnv = [
+    "HERMES_HOME=%h/.hermes"
+    # 求值期已校验过的默认路由/模型（selectedRoute/selectedModel 在这里被
+    # 强制求值，写错会在 build 阶段报错而不是运行期 404）。
+    "HERMES_PROVIDER=${selectedRoute.name}"
+    "HERMES_MODEL=${selectedModel.id}"
+  ];
+
   # Hermes 的 custom_providers 条目（name/base_url/key_env/models）。base_url 由
   # merge 时统一填入 DEEPSEEK_RELAY_BASE_URL（sops 值，不能进 store）；models 的
   # 元数据取 llm-routes 已校验过的 contextWindow/maxTokens，Hermes 用它显示上下文
@@ -96,6 +115,13 @@ let
     }) r.models;
   }) routes;
   providersFile = pkgs.writeText "hermes-custom-providers.json" (builtins.toJSON providerEntries);
+
+  # 压缩阈值：hermes 的 compression.model_thresholds 只吃比率（值替换全局
+  # threshold，触发点 = ratio × 模型窗口），绝对值声明在 routes.nix 的模型元数据
+  # 里，与 dsh 的 compaction-basic 共用同一份事实源 —— 否则「astra 压到 250k」
+  # 会变成两个仓库两处手改。
+  compactionThresholdsFile = pkgs.writeText "hermes-compaction-thresholds.json"
+    (builtins.toJSON llmRoutes.compactionRatios);
 
   # 交互式 CLI 与 gateway 共用：source 一次解密后的 env 再 exec 原二进制。
   # env 文件缺席时不报错（首轮 activation 前 `hermes --version` 仍可用）。
@@ -132,17 +158,40 @@ let
   # hermes.env 和子进程环境里。
   mergeConfig = pkgs.writeShellApplication {
     name = "hermes-config-merge";
+    # diffutils / util-linux 是 --check 与锁需要的，不是原脚本的依赖。
     runtimeInputs = with pkgs; [
       coreutils
       yq-go
+      jq
+      diffutils
+      util-linux
     ];
     text = ''
+      mode="''${1:-apply}"
+      case "$mode" in
+        apply | --check) ;;
+        *)
+          echo "usage: hermes-config-merge [apply|--check]" >&2
+          exit 64
+          ;;
+      esac
       cfg="''${HERMES_HOME:-$HOME/.hermes}/config.yaml"
       : "''${DEEPSEEK_RELAY_BASE_URL:?DEEPSEEK_RELAY_BASE_URL missing (hermes.env)}"
       : "''${RELAY_API_KEY:?RELAY_API_KEY missing (hermes.env)}"
       : "''${DSH_MCP_TOKEN:?DSH_MCP_TOKEN missing (hermes.env)}"
       mkdir -p "$(dirname "$cfg")"
       [ -f "$cfg" ] || printf '{}\n' > "$cfg"
+      # 锁：定时器与 `systemctl --user restart hermes-config` 可能同时进来，
+      # 而 yq -i 是原地改写 —— 没有锁时两份写入可以交错成一棵坏 YAML。
+      exec 9>"$(dirname "$cfg")/.config.lock"
+      flock -w 30 9 || {
+        echo "hermes-config-merge: 等 config.yaml 的锁超时" >&2
+        exit 75
+      }
+      # 先渲染到副本：--check 只比较、不落盘；apply 才原子替换。
+      staged="$(mktemp "$cfg.XXXXXX")"
+      trap 'rm -f "$staged"' EXIT
+      cp "$cfg" "$staged"
       # 下面 yq 表达式里的 `''${...}` 是 hermes 的占位符，故意不让 shell 展开。
       # shellcheck disable=SC2016
       yq -i '
@@ -150,6 +199,9 @@ let
         .model.default = strenv(HERMES_MODEL) |
         .model.base_url = strenv(DEEPSEEK_RELAY_BASE_URL) |
         .custom_providers = (load("${providersFile}") | map(.base_url = strenv(DEEPSEEK_RELAY_BASE_URL))) |
+        # 压缩阈值：比率口径（trigger = ratio × 模型窗口）。`*` 是 yq 的 map 深合并，
+        # 保留用户/上游已写在 config.yaml 里的其它 model_thresholds。
+        .compression.model_thresholds = ((.compression.model_thresholds // {}) * (load("${compactionThresholdsFile}"))) |
         .mcp_servers.dsh.url = "http://127.0.0.1:3080/mcp" |
         .mcp_servers.dsh.headers.Authorization = ("Bearer " + strenv(DSH_MCP_TOKEN)) |
         # DSH 端点本身愿意等 1800s（dsh_run_prompt 的默认 timeoutMs）；hermes 的
@@ -171,7 +223,23 @@ let
         .mcp_servers.["dsh-search"].command = "${searchMcp.package}/bin/dsh-search-mcp" |
         .mcp_servers.["dsh-search"].env.DEEPSEEK_RELAY_BASE_URL = "''${DEEPSEEK_RELAY_BASE_URL}" |
         .mcp_servers.["dsh-search"].env.RELAY_API_KEY = "''${RELAY_API_KEY}"
-      ' "$cfg"
+      ' "$staged"
+      if [ "$mode" = "--check" ]; then
+        # 语义比较，不是文本比较：hermes 自己写回时会改 yq 的排版（flow/block、
+        # 键序），文本 diff 会把纯格式化报成漂移，report 模式就变成噪声。
+        # 先各自转 JSON 再用 jq -S 规范化键序。
+        # - 是运行期文件，+ 是声明值。退出码 2 供 timer 在 journal 里一眼分辨。
+        if diff -u --label "runtime $cfg" --label "declared" \
+          <(yq -o=json '.' "$cfg" | jq -S .) \
+          <(yq -o=json '.' "$staged" | jq -S .); then
+          echo "hermes config: 无漂移（运行期文件与声明值一致）"
+        else
+          echo "hermes config: 上面是漂移（- 运行期文件 / + 声明值）" >&2
+          exit 2
+        fi
+      else
+        mv -f "$staged" "$cfg"
+      fi
     '';
   };
 in
@@ -196,10 +264,35 @@ in
         `hermes-config` 重启会回到这里声明的值。
       '';
     };
+
+    manageConfig = lib.mkOption {
+      type = lib.types.enum [
+        "boot"
+        "report"
+        "enforce"
+      ];
+      default = "report";
+      description = ''
+        `~/.hermes/config.yaml` 是 hermes 会写回的运行时状态，所以只能「声明键
+        幂等覆盖 + 其余保留」，做不到整份文件托管。三档：
+
+        - `boot`：只在 `hermes-config.service` 启动时 merge（旧行为）。
+        - `report`：加一个 timer 定期跑 `--check`，只把漂移打进 journal，不写盘。
+        - `enforce`：timer 直接 apply，声明键在漂移后一个周期内被改回。
+
+        `enforce` 的代价：运行期 `/model` 切换会在下个周期被还原成 `model` 选项
+        声明的路由/模型（gateway 只在启动时读该文件，所以不会打断进行中的对话）。
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
-    home.packages = [ hermesWrapped ];
+    home.packages = [
+      hermesWrapped
+      # 手动核对/修复用：`hermes-config-merge --check` 打印漂移，
+      # `hermes-config-merge` 直接 apply。需要先 source ~/.config/hermes.env。
+      mergeConfig
+    ];
 
     # CLI 的即时可达路径：home.packages 在 NixOS 的 `useUserPackages` 下要等
     # **系统层** switch 才进 /etc/profiles/per-user/jojo；在那之前系统 profile
@@ -237,16 +330,45 @@ in
       Service = {
         Type = "oneshot";
         RemainAfterExit = true;
-        Environment = [
-          "HERMES_HOME=%h/.hermes"
-          # 求值期已校验过的默认路由/模型（selectedRoute/selectedModel 在这里被
-          # 强制求值，写错会在 build 阶段报错而不是运行期 404）。
-          "HERMES_PROVIDER=${selectedRoute.name}"
-          "HERMES_MODEL=${selectedModel.id}"
-        ];
+        Environment = configEnv;
         EnvironmentFile = "-%h/.config/hermes.env";
         ExecStart = "${lib.getExe mergeConfig}";
       };
+    };
+
+    # 漂移检测 / 强制回写。config.yaml 是 hermes 会写回的运行时状态，所以声明值
+    # 只能靠幂等 merge 维持：boot 一次不够 —— 长跑期间 /model 切换、设置页改动都会
+    # 让它偏离。report 只把差异打进 journal（退出码 2 → 单元 failed，这是故意的
+    # 信号），enforce 直接 apply（声明键在下个周期被改回）。
+    #
+    # 为什么不做 path 单元监听 config.yaml：hermes 每次写回都会触发，与 enforce 的
+    # 写回互相追逐（写 → 触发 → 再写），而周期定时器把冲突次数压到可解释的量级。
+    systemd.user.services.hermes-config-check = lib.mkIf (cfg.manageConfig != "boot") {
+      Unit = {
+        Description = "Compare declared Hermes config against the runtime file";
+        After = [ "sops-nix.service" ];
+        Wants = [ "sops-nix.service" ];
+      };
+      Service = {
+        Type = "oneshot";
+        Environment = configEnv;
+        EnvironmentFile = "-%h/.config/hermes.env";
+        ExecStart = "${lib.getExe mergeConfig} ${
+          if cfg.manageConfig == "enforce" then "apply" else "--check"
+        }";
+      };
+    };
+
+    systemd.user.timers.hermes-config-check = lib.mkIf (cfg.manageConfig != "boot") {
+      Unit.Description = "Periodic Hermes config drift check (manageConfig = ${cfg.manageConfig})";
+      Timer = {
+        # 开机 5 分钟后第一次，之后每 15 分钟。Persistent 让跨过周期的关机/休眠
+        # 在下次启动后补跑，而不是静默跳过。
+        OnBootSec = "5min";
+        OnUnitActiveSec = "15min";
+        Persistent = true;
+      };
+      Install.WantedBy = [ "timers.target" ];
     };
 
     systemd.user.services.hermes-gateway = lib.mkIf cfg.gateway.enable {

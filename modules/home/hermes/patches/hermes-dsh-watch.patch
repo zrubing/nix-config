@@ -1,7 +1,7 @@
 diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 --- a/gateway/dsh_watch.py	1970-01-01 08:00:00.000000000 +0800
-+++ b/gateway/dsh_watch.py	2026-12-14 10:12:19.376068019 +0800
-@@ -0,0 +1,571 @@
++++ b/gateway/dsh_watch.py	2026-12-14 14:15:22.379654380 +0800
+@@ -0,0 +1,691 @@
 +"""Keep one live status bubble per DSH session, and deliver detached runs back to the chat.
 +
 +``dsh_run_prompt(wait=false)`` / ``dsh_continue_session(wait=false)`` return as soon as the
@@ -23,6 +23,12 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +inside the tool (``wait`` omitted or true) is therefore watched from ``tool.started``, where the
 +session id is already known; it renders the bubble but never wakes, because the call itself
 +hands the model the final text.
++
++Batched calls need one more step. The gateway's own ``tool_call`` bridge runs several tools
++inside a single model call, each entry through ``model_tools.handle_function_call`` -- a path
++that fires no progress callback. Those entries therefore never arrive here under their own
++names, and a batched ``dsh_continue_session`` would run with no bubble at all. The bridge
++wrapper is unwrapped below, so a batched entry takes exactly the direct call's path.
 +
 +Only the gateway calls into here; the tool handlers stay model-facing. The watcher talks to the
 +already-connected MCP session directly, deliberately without the tool handlers' ``_rpc_lock``:
@@ -134,9 +140,119 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +    return inner if isinstance(inner, dict) else None
 +
 +
++# The gateway's own ``tool_call`` bridge runs a batch of tools inside one model call:
++# ``dispatch_connector_batch`` executes each entry through ``model_tools.handle_function_call``,
++# which fires no progress callback. The wrapper is therefore the only lifecycle event the
++# gateway emits, so a batched DSH call never arrives here under its own name -- and a batched
++# ``dsh_continue_session`` would run with no bubble at all.
++_BRIDGE_TOOL = "tool_call"
++
++
++def _short_name(name: Any) -> str:
++    return str(name or "").split("__")[-1].strip()
++
++
++def _bridge_entries(args: Any) -> "list[dict]":
++    """``{"calls": [{name, arguments}, ...]}`` of a ``tool_call`` invocation, tolerantly."""
++    raw = args.get("calls") if isinstance(args, dict) else None
++    if isinstance(raw, str):
++        try:
++            raw = json.loads(raw)
++        except ValueError:
++            return []
++    if isinstance(raw, dict):
++        raw = [raw]
++    if not isinstance(raw, list):
++        return []
++    return [entry for entry in raw if isinstance(entry, dict)]
++
++
++def _entry_arguments(entry: dict) -> dict:
++    raw = entry.get("arguments")
++    if isinstance(raw, str):
++        try:
++            raw = json.loads(raw)
++        except ValueError:
++            return {}
++    return raw if isinstance(raw, dict) else {}
++
++
++def _entry_payload(entry: dict) -> Optional[dict]:
++    """One batch entry's own JSON object out of its ``{"response": ...}`` slot."""
++    value = entry.get("response")
++    if isinstance(value, dict):
++        if "status" in value or "sessionId" in value:
++            return value
++        return _inner_payload(json.dumps(value, ensure_ascii=False))
++    return _inner_payload(value)
++
++
++def _batch_payload(text: Any) -> Optional[dict]:
++    """The ``{"results": [...]}`` envelope of a ``tool_call`` batch result."""
++    if not isinstance(text, str):
++        return None
++    start = text.find('{"results"')
++    if start < 0:
++        return None
++    try:
++        # Raw-decode: the persisted wrapper text follows the JSON, and a second object must
++        # not be invented (same reason as ``_inner_payload``).
++        outer, _end = json.JSONDecoder().raw_decode(text[start:])
++    except ValueError:
++        return None
++    return outer if isinstance(outer, dict) else None
++
++
++def _observe_bridge_event(progress, event_type: str, args: Any, kwargs: dict) -> None:
++    """Route a batched ``tool_call``'s entries down the same paths a direct call takes."""
++    if event_type == "tool.started":
++        for entry in _bridge_entries(args):
++            name = _short_name(entry.get("name"))
++            if name not in _DETACHED_TOOLS:
++                continue
++            entry_args = _entry_arguments(entry)
++            if name == "dsh_run_prompt":
++                _remember_label(entry_args)
++                continue
++            session_id = str(entry_args.get("sessionId") or "").strip()
++            if session_id:
++                started(progress, entry_args, session_id)
++            else:
++                logger.info("DSH watch: batched %s carries no sessionId; nothing to watch", name)
++        return
++    if event_type != "tool.completed":
++        return
++    payload = _batch_payload((kwargs or {}).get("result"))
++    if not payload:
++        return
++    for entry in payload.get("results") or []:
++        if not isinstance(entry, dict):
++            continue
++        inner = _entry_payload(entry)
++        if not inner or str(inner.get("status") or "") != "started":
++            continue
++        session_id = str(inner.get("sessionId") or "").strip()
++        if not session_id:
++            continue
++        name = _short_name(entry.get("name"))
++        # The label queue is filled in call order at tool.started, so the batch pops its own
++        # labels in the same order the entries come back.
++        label_args = _take_label() if name == "dsh_run_prompt" else {}
++        _register(
++            progress,
++            session_id,
++            label=_label_from(label_args, session_id),
++            wake=True,
++            attach=False,
++        )
++
++
 +def observe_tool_event(progress, event_type: str, tool_name: str, args: Any, kwargs: dict) -> None:
 +    """Feed one tool lifecycle event: watch a continuing session, adopt a detached run."""
-+    short = str(tool_name or "").split("__")[-1]
++    short = _short_name(tool_name)
++    if short == _BRIDGE_TOOL:
++        _observe_bridge_event(progress, event_type, args, kwargs)
++        return
 +    if short not in _DETACHED_TOOLS:
 +        return
 +    if event_type == "tool.started":
@@ -215,9 +331,11 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +        ctx = getattr(progress, "_ctx", None)
 +        source = getattr(ctx, "source", None) if ctx is not None else None
 +        if runner is None or source is None:
++            logger.info("DSH watch: no runner/source on the progress object; cannot watch %s", session_id)
 +            return
 +        config = _watch_config()
 +        if not config["enabled"]:
++            logger.info("DSH watch: disabled by dsh.background_watch.enabled; not watching %s", session_id)
 +            return
 +        tasks = getattr(runner, "_dsh_watch_tasks", None)
 +        if tasks is None:
@@ -225,6 +343,7 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +            runner._dsh_watch_tasks = tasks
 +        current = tasks.get(session_id)
 +        if current is not None and not current.done():
++            logger.info("DSH watch: %s is already watched; keeping the running watcher", session_id)
 +            return
 +        watcher = DshWatch(
 +            runner=runner, source=source, session_id=session_id, config=config,
@@ -232,6 +351,7 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +        )
 +        future = progress._schedule(watcher.run(), f"dsh watch {session_id}")
 +        if future is None:
++            logger.info("DSH watch: could not schedule a watcher for %s", session_id)
 +            return
 +        tasks[session_id] = future
 +
@@ -574,8 +694,8 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +        seconds = int(max(0.0, time.monotonic() - self.started))
 +        return f"{seconds // 60}:{seconds % 60:02d}"
 diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
---- a/gateway/run_turn_progress.py	2026-12-08 15:54:44.608945860 +0800
-+++ b/gateway/run_turn_progress.py	2026-12-08 17:20:08.143232403 +0800
+--- a/gateway/run_turn_progress.py	2026-12-14 14:15:22.284670048 +0800
++++ b/gateway/run_turn_progress.py	2026-12-14 14:15:22.391834671 +0800
 @@ -171,6 +171,13 @@
          if event_type == "subagent.complete":
              self._progress_subagent_notice(preview, kwargs)
