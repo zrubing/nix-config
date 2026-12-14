@@ -100,6 +100,24 @@ let
     "HERMES_MODEL=${selectedModel.id}"
   ];
 
+  # gpt-6.3-astra 已从共享 relay route 的 models 移出（dsh 把它改挂 catalog 路由
+  # openai，避免选择器出现同名两条；见 llm-routes/routes.nix）。hermes 的自定义
+  # provider 仍需要它在清单里：运行期 `/model` 才能选到，context_length 也才有
+  # 真值。只加到 hermes 的 provider 条目，不动共享 route —— 否则 dsh 的 relay
+  # 路由会再出现一条 chat 协议的 astra。元数据复用 relayModelMeta（与 codex /
+  # compaction 同源）。
+  extraModels = {
+    relay = lib.optional (llmRoutes.relayModelMeta ? "gpt-6.3-astra") (
+      let
+        m = llmRoutes.relayModelMeta."gpt-6.3-astra";
+      in
+      {
+        id = "gpt-6.3-astra";
+        inherit (m) contextWindow maxTokens;
+      }
+    );
+  };
+
   # Hermes 的 custom_providers 条目（name/base_url/key_env/models）。base_url 由
   # merge 时统一填入 DEEPSEEK_RELAY_BASE_URL（sops 值，不能进 store）；models 的
   # 元数据取 llm-routes 已校验过的 contextWindow/maxTokens，Hermes 用它显示上下文
@@ -112,7 +130,7 @@ let
       id = m.id;
       context_length = m.contextWindow;
       max_tokens = m.maxTokens;
-    }) r.models;
+    }) (r.models ++ (extraModels.${r.name} or [ ]));
   }) routes;
   providersFile = pkgs.writeText "hermes-custom-providers.json" (builtins.toJSON providerEntries);
 
@@ -143,9 +161,10 @@ let
     inherit lib inputs system;
   };
 
-  # config.yaml 的幂等 merge：只碰 model / custom_providers / mcp_servers.dsh /
-  # mcp_servers.dsh-search / dsh.background_watch / display.platforms.telegram，
-  # 其它键（channel、approvals、toolsets、…）原样保留。
+  # config.yaml 的幂等 merge：只碰 model / agent.reasoning_overrides /
+  # custom_providers / mcp_servers.dsh / mcp_servers.dsh-search /
+  # dsh.background_watch / display.platforms.telegram，其它键（channel、
+  # approvals、toolsets、…）原样保留。
   #
   # token 直接写进 config.yaml（0600）而不是 `''${DSH_MCP_TOKEN}` 引用：hermes 的
   # `${VAR}` 替换只承诺在 MCP transport 的 command/args/url/headers 上生效，而
@@ -198,6 +217,10 @@ let
         .model.provider = strenv(HERMES_PROVIDER) |
         .model.default = strenv(HERMES_MODEL) |
         .model.base_url = strenv(DEEPSEEK_RELAY_BASE_URL) |
+        # 默认思考档：gpt-6.3-astra 用 high（per-model override 优先于全局
+        # agent.reasoning_effort；未声明时 custom provider 默认给 medium）。
+        # 与已有 override 深合并而不是整块替换，保留其它模型的用户设置。
+        .agent.reasoning_overrides = ((.agent.reasoning_overrides // {}) * {"gpt-6.3-astra": "high"}) |
         .custom_providers = (load("${providersFile}") | map(.base_url = strenv(DEEPSEEK_RELAY_BASE_URL))) |
         # 压缩阈值：比率口径（trigger = ratio × 模型窗口）。`*` 是 yq 的 map 深合并，
         # 保留用户/上游已写在 config.yaml 里的其它 model_thresholds。
