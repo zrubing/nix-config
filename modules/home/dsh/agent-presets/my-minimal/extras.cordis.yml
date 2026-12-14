@@ -165,8 +165,9 @@
       name: './dsh-blackhole/lib/compaction.js'
       # 压力阈值：上下文占用达到 min(contextWindow × 0.4,
       # contextWindow − 预留输出 − headroomTokens(默认 65536)) 即触发自动压缩
-      # （0.8 是 dsh 默认）。同一数值还写在 my-ptc（default.nix 的 yq 替换）
-      # 与 my-router-standard，改这里要一起改那两处。
+      # （0.8 是 dsh 默认）。这只是无显式策略模型的默认值；模型级 modelPolicies
+      # （astra 250k / retain 40k）由 pkgs/dsh-local/presets.nix 构建期从
+      # routes.nix 注入本行 config，不要在这里手写模型策略。
       config:
         thresholdRatio: 0.4
 

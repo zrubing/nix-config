@@ -105,7 +105,7 @@ const baseConfig = {
   provider: 'spawn',
   agentPreset: 'my-minimal',
   agentOptions: {
-    provider: 'relay-responses',
+    provider: 'openai',
     model: 'gpt-6.3-astra',
     reasoningEffort: 'max',
     maxTokens: 16000,

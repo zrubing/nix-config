@@ -57,6 +57,7 @@ let
     inherit lib inputs;
     system = pkgs.stdenv.hostPlatform.system;
     mcpEntries = mcpServers.dshPatchEntries;
+    inherit compactionPolicies;
   };
 
   # dsh-tui 的显示偏好覆盖行（关掉开屏鲸鱼与闲置动画，minimal 显式保持 false，
@@ -731,17 +732,17 @@ let
   '';
 
   # ── 共享的 LLM 路由事实（modules/home/llm-routes/routes.nix）──────────────
-  # relay 的 provider 声明（api / key env / compat / reasoning / models 的能力
-  # 元数据）pi 侧也要读，故放共享模块——两处各写一份会漂移（2026-09-14 实测：
-  # 两侧 relay key 不同，dsh key 对 v4-flash/v4-pro 全部 403）。
+  # deepseek-relay 的 provider 声明（api / key env / compat / reasoning / models
+  # 的能力元数据）pi 侧也要读，故放共享模块——两处各写一份会漂移（2026-09-14
+  # 实测：两侧 relay key 不同，dsh key 对 v4-flash/v4-pro 全部 403）。
   # runinfra 的 seed 清单由本模块从 pi 扩展源码树（flake input）派生，pi 侧改为
   # 读 autosync 发布的 catalog（见下方 adapter 注释），故 adapter 留在下面；
   # 容量不再有本地覆盖——网关 /v1/models 是唯一来源。
   llmRoutes = import ../llm-routes/routes.nix { inherit lib; };
   # deepseek-relay：企业 relay 网关上的 DeepSeek 专用令牌
   deepseekRelayRoute = llmRoutes.deepseekRelay;
-  # relay：同一网关、另一把按模型授权的令牌（gemini + claude 三家共用）
-  relayRoute = llmRoutes.relay;
+  # 共享的 relay 路由（gemini/claude/minimax 四个 chat 模型）只给 pi/hermes；
+  # dsh 不再声明该路由（astra 走下面 catalog 路由 openai）。
   # nvidia-nim adapter 与本文件的 emitter 共用同一套级别枚举
   inherit (llmRoutes) thinkingLevels;
 
@@ -814,7 +815,7 @@ let
   # 文件）；模型条目结构固定（扁平字段 + 最多二层 map），故手写 block 风格
   # emitter。indented string 的插值行只有首行继承源缩进、后续行原样落到列 0，
   # 所以整块必须预缩进到绝对列位（models: 在列 8 → 条目在列 10）。
-  # nvidia-nim adapter 与 relay 路由共用本套规则。
+  # nvidia-nim adapter 与自定义路由共用本套规则。
   yamlScalar = v:
     if builtins.isInt v then builtins.toString v
     else if v == true then "true"
@@ -1144,8 +1145,8 @@ let
   # YAML 传输。同一份文本派生两个产物：
   #
   #   bundleProviders  —— 进 bundle 层（llmRoutesBundle）。**不含** baseURL 还是
-  #                       占位符的路由（deepseek-relay / relay /
-  #                       openai）：它们的端点是运行时才有的，store 里不能有，所以
+  #                       占位符的路由（deepseek-relay / openai）：它们的端点是
+  #                       运行时才有的，store 里不能有，所以
   #                       只活在下面那份 profile 渲染结果里。于是 bundle 层零
   #                       `!!js`，pi-ai 的 Config() 永远看到字符串。
   #   profilePatch     —— activation 渲染进 profile 层：完整表，端点写占位符
@@ -1196,22 +1197,6 @@ let
           # reasoningEfforts，缺失 = 该模型"无推理能力"→ 选择器不显示思考强度。
           models:
   ${routeModelsYaml deepseekRelayRoute}
-        # relay：同一个企业 relay 网关、同一把 key（clan vars relay/api-key，
-        # 与 deepseek-relay 路由共用），仅模型清单不同。端点复用同一占位符，
-        # activation 一次替换所有实例（见 home.activation.dshProfileProviders）。
-        # 模型清单是 routes.nix 里的
-        # 字面声明（gemini-4-carbon / claude-opus-5-5 / claude-fable-5-2 /
-        # minimax-m4 / gpt-6.3-astra），不跟 models.lock.json 对账；要跟随网关清单再补
-        # autosync 描述符。
-        relay:
-          apiKeyEnv: ${relayRoute.apiKeyEnv}
-          displayName: ${relayRoute.displayName}
-          api: ${relayRoute.api}
-          baseURL: "${relayBaseUrlPlaceholder}"
-  ${routeCompatYaml relayRoute}
-          reasoning: ${relayRoute.reasoning}
-          models:
-  ${routeModelsYaml relayRoute}
         # opencode-go 是 pi-ai 内置 catalog 路由（OpenCode Go 网关，
         # 含 deepseek-v4-pro/flash、glm-5.2、kimi-k3、qwen3.7 等模型），
         # 认证环境变量 OPENCODE_API_KEY 与 jojo home 注入一致。
@@ -1334,6 +1319,12 @@ let
           # 网关不一定实现 Responses 的 websocket 续传（pi-ai 的 transport: auto 会先试
           # websocket-cached）；sse 是唯一有实测保证的传输。astra 现在走这条路由。
           transport: sse
+          # 默认思考档。dsh 的 provider schema 只有路由级 reasoning（models /
+          # modelOverrides 字段里没有默认档），profile.reasoning 会成为该路由每个
+          # 支持该档模型（gpt-6.3-astra / gpt-5.6-sol）的 defaultEffort：选择器以
+          # 此为初值，请求未显式指定档位时也按它发（requested ?? defaultEffort）。
+          # astra 的可用档 low..max 来自 catalog，high 在两者内。
+          reasoning: high
           modelOverrides:
             gpt-5.6-sol:
               contextWindow: 272000
@@ -1347,19 +1338,16 @@ let
               contextWindow: 1050000
   '';
 
-  # 压缩策略行（compaction-basic）。阈值本身声明在 routes.nix 的模型元数据里，
+  # 压缩策略（按 provider/model 的阈值）。阈值本身声明在 routes.nix 的模型元数据里，
   # 这里只把「哪些 route 的哪些模型」映射成 dsh 的 provider/model 二元组 + 比率。
   #
-  # 落在 bundle 层而不是 profile 层：不含端点，对三个 profile 都成立；profile 层
-  # 那份只该装 baseURL 派生的东西（见下面两条产物的分工）。
-  #
-  # 注意 patch 行是**整体替换 config**（本文件 65-68 行的实测结论），所以这行
-  # 必须自带完整策略。上游 compaction-basic 行当前没有 config，未声明的键由
-  # schema 默认补（thresholdRatio 0.8 / retainRatio 0.16 / headroomTokens 65536）；
-  # 上游将来若补了 config，这里会覆盖它 —— 届时把需要的键显式抄进来。
+  # 这份列表交给 pkgs/dsh-local/presets.nix 注入每份 preset 实际装配的 compaction
+  # 后端行（my-* 用 blackhole-compact，router-standard 用 compaction-basic）。
+  # 不能写在 profile 根层的 compaction-basic 行：web-app 把根行标成 disabled，
+  # agent preset 又用 blackhole-compact 替换 shipped 行，根层 patch 打不到实际
+  # 运行的插件，模型策略会静默失效（2026-12-14 实测 ask/discuss 会话）。
   compactionTargets = [
     { provider = "deepseek-relay"; route = deepseekRelayRoute; }
-    { provider = "relay"; route = relayRoute; }
   ];
   compactionPolicies = lib.concatMap (
     target:
@@ -1389,19 +1377,9 @@ let
       retainTokens = m.compactionRetainTokens;
     }
   );
-  # 空策略时不产出这一行：多一个空 modelPolicies 的 compaction-basic 行只会
-  # 让人误以为哪里配了东西。
-  compactionRows = pkgs.writeText "dsh-compaction-rows.json" (
-    builtins.toJSON (
-      lib.optional (compactionPolicies != [ ]) {
-        id = "compaction-basic";
-        config.modelPolicies = compactionPolicies;
-      }
-    )
-  );
 
   # bundle 层那份：整表减去所有 baseURL 仍是运行期占位符的路由（目前三条：
-  # deepseek-relay / relay / openai）。判据是占位符本身而不是
+  # deepseek-relay / openai）。判据是占位符本身而不是
   # 路由名清单：新增一条同网关路由时只改上面的 provider 表，这里自动跟随。
   # 减掉而不是留空 baseURL 的原因：resolveProfiles 在 apply 期就会为「声明了
   # models 却没有 baseURL、catalog 又描述不了」的路由抛错，整根 llm-pi-ai 纤维
@@ -1410,10 +1388,9 @@ let
   bundleProviders = pkgs.runCommand "dsh-llm-pi-ai-providers-bundle.yml" {
     nativeBuildInputs = [ pkgs.yq-go ];
   } ''
-    SRC=${llmPiAiProvidersFull} PH=${relayBaseUrlPlaceholder} ROWS=${compactionRows} yq -n '
+    SRC=${llmPiAiProvidersFull} PH=${relayBaseUrlPlaceholder} yq -n '
       load(strenv(SRC)).providers as $p
       | [ { "id": "llm-pi-ai", "config": { "providers": ($p | with_entries(select(.value.baseURL != strenv(PH)))) } } ]
-        + load(strenv(ROWS))
     ' | yq -P > $out
   '';
 
@@ -1430,7 +1407,7 @@ let
   llmRoutesBundle = mkRowBundle {
     name = "dsh-llm-routes";
     patch = bundleProviders;
-    description = "llm-pi-ai provider table (endpoint-free; relay/openai are rendered per profile)";
+    description = "llm-pi-ai provider table (endpoint-free; deepseek-relay/openai are rendered per profile)";
   };
 
 in

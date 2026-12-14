@@ -58,6 +58,11 @@
   # 不能用 `strenv()` 读环境变量（未定义时 yq 静默给空串，产出的行 `name: ""` 直到
   # 运行期才以 `names no plugin` 暴露）。
   blackholeCompaction,
+  # 按 provider/model 的压缩阈值覆盖（来自 modules/home/llm-routes/routes.nix）。
+  # 必须注入每个 preset 的 compaction 后端行：profile 根层 compaction-basic 在
+  # web-app 里是 disabled，agent preset 又把 shipped 行换成了 blackhole-compact，
+  # 根层 patch 从来打不到实际运行的插件。
+  compactionPolicies,
 }:
 
 let
@@ -405,6 +410,33 @@ pkgs.runCommand "dsh-local-presets-cordis.patch.yml"
                         "order": $myRouterMeta.order, "plugins": $myRouterComp } } ] }
       ]
     ' > $out
+
+    # 把 routes.nix 的模型级压缩策略注入每份 preset 实际使用的 compaction 行
+    # （blackhole-compact，以及 router-standard 的 compaction-basic）。保留行内
+    # 已有的 thresholdRatio 0.4 作为无显式策略模型的默认值；modelPolicies 只覆盖
+    # 声明的 provider/model（当前是 openai/gpt-6.3-astra 的 250k 阈值 / 40k retain）。
+    yq -i '
+      (.. | select(tag == "!!map")
+           | select(.id? == "blackhole-compact" or .id? == "compaction-basic"))
+      |= (.config = ((.config // {}) * {"modelPolicies": ${builtins.toJSON compactionPolicies}}))
+    ' "$out"
+
+    # 五份本地 preset 各恰好一条实际装配的压缩行；每条都必须带上 astra 的模型策略，
+    # 否则求值/构建通过但运行期仍退回到 0.4 的默认阈值（本轮 bug 的形态）。
+    compactRows=$(yq -r '[.. | select(tag == "!!map")
+      | select(.id? == "blackhole-compact" or .id? == "compaction-basic")] | length' "$out")
+    [ "$compactRows" -eq 5 ] || {
+      printf 'dsh-local presets: %s compaction backend row(s), expected 5 (one per local preset)\n' "$compactRows" >&2
+      exit 1
+    }
+    missingPolicyRows=$(yq -r '[.. | select(tag == "!!map")
+      | select(.id? == "blackhole-compact" or .id? == "compaction-basic")
+      | select(([.config.modelPolicies[]?
+                 | select(.provider == "openai" and .model == "gpt-6.3-astra")] | length) == 0)] | length' "$out")
+    [ "$missingPolicyRows" -eq 0 ] || {
+      printf 'dsh-local presets: %s compaction backend row(s) lack openai/gpt-6.3-astra modelPolicies\n' "$missingPolicyRows" >&2
+      exit 1
+    }
 
     # 最终产物再校验一次。上面校验的是四个重写产物，而 $out 还经过 load + `|=` 替换 +
     # 数组拼接 —— 每一步都可能重新引入 `name: null`（yq 的 `|=` 路径赋值是主要来源）。

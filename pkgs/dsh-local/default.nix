@@ -26,6 +26,10 @@
   system,
   # MCP 条目的 cordis insert 行（YAML 文本），来自 modules/home/mcp-servers。
   mcpEntries,
+  # 模型级压缩策略（provider/model/thresholdRatio/retainTokens），来自
+  # modules/home/llm-routes/routes.nix；presets.nix 把它注入每个 preset 的
+  # 实际 compaction 后端行。
+  compactionPolicies,
 }:
 
 let
@@ -1046,7 +1050,7 @@ const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
   };
 
   presetsPatch = import ./presets.nix {
-    inherit lib rewrites blackholeCompaction;
+    inherit lib rewrites blackholeCompaction compactionPolicies;
     inherit (upstreamPkgs) pkgs;
     # web-app 是 installation 自带的 bundle，新模型下它的输出只有 manifest，
     # 包本体在 <runtime>/node_modules 里 —— 读文案/预设必须走 installation。

@@ -216,6 +216,8 @@
       # 压力阈值：上下文占用达到 min(contextWindow × 0.4,
       # contextWindow − 预留输出 − headroomTokens(默认 65536)) 即触发自动压缩
       # （官方 router-standard 用 0.55；此处与 my-minimal / my-ptc 统一成 0.4）。
+      # 这只是无显式策略模型的默认值；模型级 modelPolicies（astra 250k / retain
+      # 40k）由 pkgs/dsh-local/presets.nix 构建期从 routes.nix 注入本行 config。
       config:
         thresholdRatio: 0.4
 

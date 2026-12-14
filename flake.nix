@@ -404,6 +404,8 @@
         inherit inputs;
         system = "x86_64-linux";
         mcpEntries = "";
+        # 单包测试不构建 preset；真实策略由 modules/home/dsh 从 routes.nix 传入。
+        compactionPolicies = [ ];
       };
 
       # hermes 侧那个「DSH 搜索包成 MCP 工具」的包与它的端到端测试。模块里 import 的
