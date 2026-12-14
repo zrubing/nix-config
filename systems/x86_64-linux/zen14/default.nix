@@ -31,7 +31,6 @@ in
     home.config = {
       home.sessionVariables.KUBECONFIG = "/home/jojo/.kube/config-k0s.yml";
           internal.modules.multica.enable = true;
-      internal.observabilityPortForward.enable = true;
       # 工作区 MCP 库不再下发：multica 桥忽略 mcp_servers（见
       # docs/multica-dsh-bridge.md），catalog 由 dsh profile 直接提供。
       # 原先那条指向 127.0.0.1:9110 的 mcp-auth-proxy 条目已随代理一起退役。
@@ -555,8 +554,6 @@ in
   networking.networkmanager.enable = true;
   networking.hosts = {
     "127.0.0.1" = [ "redis.test.local" "dsh-zen14.local" ];
-    "127.0.0.10" = [ "loki.local" ];
-    "127.0.0.11" = [ "tempo.local" ];
     "10.144.200.3" = [
       "multica.local"
       "multica-api.local"
