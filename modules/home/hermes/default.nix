@@ -37,9 +37,18 @@ let
   #
   # 第二个补丁补另一个洞：`dsh_run_prompt(wait=false)` 一返回，承载 progressToken 的
   # 那个 tools/call 就结束了，之后没有任何请求挂着——DSH 继续干活，却没有通道把进度
-  # 送回来。gateway/dsh_watch.py 在工具返回时接手：短轮询 dsh_wait_session（它本身就是
-  # 一次带 progressToken 的调用）驱动一条可编辑气泡，会话 turn/end 时用 deliver_wake
-  # 把最终文本注入会话；完成消息本身是一次推送，不依赖模型再问一次。
+  # 送回来。gateway/dsh_watch.py 接手：短轮询 dsh_wait_session（它本身就是一次带
+  # progressToken 的调用）驱动一条可编辑气泡，会话 turn/end 时用 deliver_wake 把最终
+  # 文本注入会话；完成消息本身是一次推送，不依赖模型再问一次。
+  #
+  # 气泡属于**会话**而不是某一次调用，所以两条路径都要接：
+  #   * `wait=false` 的调用在返回后按结果里的 sessionId 起 watcher（run_prompt 只有那时
+  #     才知道 id），完成时推 wake；
+  #   * `dsh_continue_session` 省略 `wait`（默认）时整个回合都跑在工具调用里面，网关
+  #     除了 tool.started 一行什么都看不到——在 tool.started 就按参数里的 sessionId 起
+  #     watcher，只更新气泡不推 wake（最终文本已经由调用本身交给模型了）。
+  # 同一会话的消息 id 记在 runner 上：下一轮续跑改写同一条气泡，而不是把上一轮的
+  # 「✅ DSH 完成」留在聊天里当最后一句。
   hermesBase = inputs.llm-agents.packages.${system}.hermes-agent;
   hermesPackage = hermesBase.override {
     hermes-agent-unwrapped = hermesBase.unwrapped.overrideAttrs (old: {
@@ -151,8 +160,9 @@ let
         # 而不是 "new"：new 会按工具名去重，同时跑多个 dsh_* 调用时第二个会被吞掉。
         .display.platforms.telegram.tool_progress = "all" |
         .display.platforms.telegram.busy_ack_detail = true |
-        # 后台 watcher：dsh_run_prompt(wait=false) 之后由 gateway 自己轮询
-        # dsh_wait_session，进度进一条可编辑气泡，结束时 deliver_wake 推一条完成消息。
+        # 后台 watcher：dsh_run_prompt(wait=false) 之后、以及每次 dsh_continue_session
+        # 期间，由 gateway 自己轮询 dsh_wait_session；进度进该会话唯一的一条可编辑气泡，
+        # 分离运行结束时 deliver_wake 推一条完成消息。
         # poll_seconds 是每轮 wait 的上限（也是进度延迟的上限）；edit_seconds 是气泡
         # 的编辑间隔。
         .dsh.background_watch.enabled = true |

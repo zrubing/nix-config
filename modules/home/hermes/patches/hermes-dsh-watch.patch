@@ -1,8 +1,8 @@
 diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 --- a/gateway/dsh_watch.py	1970-01-01 08:00:00.000000000 +0800
-+++ b/gateway/dsh_watch.py	2026-12-08 17:20:00.973262794 +0800
-@@ -0,0 +1,411 @@
-+"""Push progress and completion for DSH sessions that were started detached.
++++ b/gateway/dsh_watch.py	2026-12-14 10:12:19.376068019 +0800
+@@ -0,0 +1,571 @@
++"""Keep one live status bubble per DSH session, and deliver detached runs back to the chat.
 +
 +``dsh_run_prompt(wait=false)`` / ``dsh_continue_session(wait=false)`` return as soon as the
 +Harness accepts the turn. MCP progress rides the response stream of the ``tools/call`` that
@@ -16,6 +16,13 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +  while the turn runs;
 +* on completion, delivers the final text as a wake turn (``gateway.wake.deliver_wake``), so the
 +  conversation -- not just the chat -- learns the job finished and the model can answer with it.
++
++The bubble belongs to the *session*, not to one call: a session that is resumed later -- a
++``dsh_continue_session`` on a session whose previous turn already ended -- re-opens the same
++message and edits it instead of leaving ``✅ 完成`` behind as the last word. A call that waits
++inside the tool (``wait`` omitted or true) is therefore watched from ``tool.started``, where the
++session id is already known; it renders the bubble but never wakes, because the call itself
++hands the model the final text.
 +
 +Only the gateway calls into here; the tool handlers stay model-facing. The watcher talks to the
 +already-connected MCP session directly, deliberately without the tool handlers' ``_rpc_lock``:
@@ -45,28 +52,32 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +# A watch gives up after this many consecutive transport/parse failures.
 +_MAX_CONSECUTIVE_ERRORS = 6
 +
-+# Tool arguments seen at ``tool.started`` and consumed at ``tool.completed``: the completion
-+# event carries the result but not the arguments, and the prompt is the only human label a
-+# detached run has. Bounded so a long turn cannot grow it without limit.
-+_ARGS_LOCK = threading.Lock()
-+_ARGS: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
-+_ARGS_MAX = 64
++# How long a watch that started before its turn began keeps waiting for that turn to show up.
++# ``dsh_continue_session`` admits the prompt into the Harness after the tool call is dispatched,
++# so for a moment the session still reads idle; finishing then would leave ``✅`` on work that
++# had not started. Once the session has been seen running this stops applying.
++_ATTACH_GRACE_S = 60.0
++
++# The prompt is the only human label a session has before its id exists: ``dsh_run_prompt`` has
++# no session id at ``tool.started``, and ``tool.completed`` carries the result but not the
++# arguments. Started runs queue their label here and the next returning run takes the oldest.
++_LABELS_LOCK = threading.Lock()
++_LABELS: "collections.deque[dict]" = collections.deque(maxlen=16)
++
++_HEADER_RUNNING = "⏳ DSH 任务运行中"
++_HEADER_DONE = "✅ DSH 完成"
++_HEADER_BROKEN = "⚠️ DSH 监视中断"
++_HEADER_NOOP = "⚪ DSH 未开始"
 +
 +
-+def _remember_args(call_id: str, args: dict) -> None:
-+    if not call_id or not isinstance(args, dict):
-+        return
-+    with _ARGS_LOCK:
-+        _ARGS[call_id] = args
-+        while len(_ARGS) > _ARGS_MAX:
-+            _ARGS.popitem(last=False)
++def _remember_label(args: dict) -> None:
++    with _LABELS_LOCK:
++        _LABELS.append(args if isinstance(args, dict) else {})
 +
 +
-+def _take_args(call_id: str) -> dict:
-+    if not call_id:
-+        return {}
-+    with _ARGS_LOCK:
-+        return _ARGS.pop(call_id, {}) or {}
++def _take_label() -> dict:
++    with _LABELS_LOCK:
++        return _LABELS.popleft() if _LABELS else {}
 +
 +
 +def _watch_config() -> dict:
@@ -124,16 +135,21 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +
 +
 +def observe_tool_event(progress, event_type: str, tool_name: str, args: Any, kwargs: dict) -> None:
-+    """Feed one tool lifecycle event: remember the prompt early, start the watch on completion."""
++    """Feed one tool lifecycle event: watch a continuing session, adopt a detached run."""
 +    short = str(tool_name or "").split("__")[-1]
 +    if short not in _DETACHED_TOOLS:
 +        return
-+    call_id = str((kwargs or {}).get("tool_call_id") or "")
 +    if event_type == "tool.started":
-+        _remember_args(call_id, args if isinstance(args, dict) else {})
++        args = args if isinstance(args, dict) else {}
++        if short == "dsh_run_prompt":
++            _remember_label(args)
++            return
++        session_id = str(args.get("sessionId") or "").strip()
++        if session_id:
++            started(progress, args, session_id)
 +        return
 +    if event_type == "tool.completed":
-+        maybe_start(progress, tool_name, (kwargs or {}).get("result"), call_id)
++        maybe_start(progress, tool_name, (kwargs or {}).get("result"))
 +
 +
 +def _label_from(args: dict, session_id: str) -> str:
@@ -146,18 +162,55 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +    return f"session {session_id[-8:]}"
 +
 +
-+def maybe_start(progress, tool_name: str, result_text: Any, tool_call_id: str = "") -> None:
-+    """Start a watcher when a detached DSH call just returned. Never raises into the turn."""
++def started(progress, args: dict, session_id: str) -> None:
++    """Watch a session the moment a call that can keep it running is dispatched.
++
++    ``dsh_continue_session`` is only detached when the model passes ``wait: false``; with ``wait``
++    omitted -- the default -- the turn runs *inside* the tool call, and the gateway sees nothing
++    between the ``tool.started`` line and the result. Watching from here keeps the bubble truthful
++    for both shapes. A waiting call gets bubble-only watching: the model is handed the final text
++    by the call itself, so a second copy as a wake turn would be a duplicate answer.
++    """
++    _register(
++        progress,
++        session_id,
++        label=_label_from(args, session_id),
++        wake=args.get("wait") is False,
++        attach=True,
++    )
++
++
++def maybe_start(progress, tool_name: str, result_text: Any) -> None:
++    """Adopt a detached run that just returned.
++
++    ``dsh_run_prompt`` hands out its session id only in the result, so this is the first moment it
++    can be watched; a call that waited returns its completion payload here and needs no watcher.
++    """
 +    try:
 +        short = str(tool_name or "").split("__")[-1]
 +        if short not in _DETACHED_TOOLS:
 +            return
 +        payload = _inner_payload(result_text)
++        args = _take_label() if short == "dsh_run_prompt" else {}
 +        if not payload or payload.get("status") != "started":
 +            return
 +        session_id = str(payload.get("sessionId") or "").strip()
 +        if not session_id:
 +            return
++        _register(
++            progress,
++            session_id,
++            label=_label_from(args, session_id),
++            wake=True,
++            attach=False,
++        )
++    except Exception:
++        logger.debug("DSH watch registration failed", exc_info=True)
++
++
++def _register(progress, session_id: str, *, label: str, wake: bool, attach: bool) -> None:
++    """Attach one watcher to a session, unless one is already watching it. Never raises."""
++    try:
 +        runner = getattr(progress, "_runner", None)
 +        ctx = getattr(progress, "_ctx", None)
 +        source = getattr(ctx, "source", None) if ctx is not None else None
@@ -173,9 +226,9 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +        current = tasks.get(session_id)
 +        if current is not None and not current.done():
 +            return
-+        label = _label_from(_take_args(tool_call_id), session_id)
 +        watcher = DshWatch(
-+            runner=runner, source=source, session_id=session_id, config=config, label=label,
++            runner=runner, source=source, session_id=session_id, config=config,
++            label=label, wake=wake, attach=attach,
 +        )
 +        future = progress._schedule(watcher.run(), f"dsh watch {session_id}")
 +        if future is None:
@@ -188,20 +241,65 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +
 +        with contextlib.suppress(Exception):
 +            future.add_done_callback(_forget)
-+        logger.info("DSH watch: started for %s", session_id)
++        logger.info(
++            "DSH watch: started for %s (%s)",
++            session_id, "call in flight" if attach else "detached run returned",
++        )
 +    except Exception:
 +        logger.debug("DSH watch registration failed", exc_info=True)
 +
 +
-+class DshWatch:
-+    """One detached Harness session: one editable chat bubble, one completion wake."""
++# One status message per (chat, session), kept on the runner so the next turn on that session
++# edits the message the last turn finished in instead of posting a second, stale-looking one.
++# Bounded: a long-lived gateway sees many sessions, and the oldest message ids are only useful
++# while their session is still being resumed in the same chat.
++_BUBBLES_MAX = 128
 +
-+    def __init__(self, *, runner, source, session_id: str, config: dict, label: str = ""):
++
++def _bubble_key(source, session_id: str) -> str:
++    return f"{getattr(source, 'chat_id', '')}:{session_id}"
++
++
++def _bubbles(runner) -> "collections.OrderedDict[str, str]":
++    bubbles = getattr(runner, "_dsh_watch_bubbles", None)
++    if bubbles is None:
++        bubbles = collections.OrderedDict()
++        runner._dsh_watch_bubbles = bubbles
++    return bubbles
++
++
++def _known_bubble(runner, source, session_id: str) -> Optional[str]:
++    message_id = _bubbles(runner).get(_bubble_key(source, session_id))
++    return str(message_id) if message_id else None
++
++
++def _remember_bubble(runner, source, session_id: str, message_id: Any) -> None:
++    bubbles = _bubbles(runner)
++    key = _bubble_key(source, session_id)
++    bubbles[key] = str(message_id)
++    bubbles.move_to_end(key)
++    while len(bubbles) > _BUBBLES_MAX:
++        bubbles.popitem(last=False)
++
++
++class DshWatch:
++    """One Harness session while it runs: the session's editable bubble, optionally one wake."""
++
++    def __init__(
++        self, *, runner, source, session_id: str, config: dict, label: str = "",
++        wake: bool = True, attach: bool = False,
++    ):
 +        self.runner = runner
 +        self.source = source
 +        self.session_id = session_id
 +        self.config = config
 +        self.label = label
++        # A wake announces work the model has not seen. A call that waits inside the tool hands
++        # the model the final text, so its watch stays bubble-only.
++        self.wake = wake
++        # Started before the turn was admitted: the first ``idle`` proves nothing yet.
++        self.attach_grace = _ATTACH_GRACE_S if attach else 0.0
++        self.saw_live = False
 +        self.started = time.monotonic()
 +        self.lines: collections.deque = collections.deque(maxlen=int(config["lines"]))
 +        self.lock = threading.Lock()
@@ -240,9 +338,18 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +    # -- chat surface ------------------------------------------------------
 +
 +    async def _open_bubble(self) -> None:
++        """Re-open this session's bubble, or open one when it has none (or it was deleted)."""
++        previous = _known_bubble(self.runner, self.source, self.session_id)
++        if previous:
++            self.message_id = previous
++            if await self._set_bubble(self._bubble_text(_HEADER_RUNNING)):
++                logger.info("DSH watch %s: reusing bubble %s", self.session_id, previous)
++                return
++            logger.info("DSH watch %s: previous bubble %s is gone", self.session_id, previous)
++            self.message_id = None
 +        try:
 +            result = await self.adapter.send(
-+                chat_id=self.source.chat_id, content=self._bubble_text("⏳ DSH 任务运行中"),
++                chat_id=self.source.chat_id, content=self._bubble_text(_HEADER_RUNNING),
 +                metadata=self.metadata,
 +            )
 +        except Exception as exc:
@@ -250,26 +357,32 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +            return
 +        if getattr(result, "success", False):
 +            self.message_id = getattr(result, "message_id", None)
++            if self.message_id:
++                _remember_bubble(self.runner, self.source, self.session_id, self.message_id)
 +
 +    async def _render_loop(self) -> None:
 +        while True:
 +            await asyncio.sleep(self._edit_interval())
-+            await self._set_bubble(self._bubble_text("⏳ DSH 任务运行中"))
++            await self._set_bubble(self._bubble_text(_HEADER_RUNNING))
 +
 +    def _edit_interval(self) -> float:
 +        """Fast while the user is watching a fresh job, slower once it has clearly settled in."""
 +        base = float(self.config["edit_seconds"])
 +        return base if time.monotonic() - self.started < 120 else max(15.0, base)
 +
-+    async def _set_bubble(self, text: str) -> None:
++    async def _set_bubble(self, text: str) -> bool:
++        """Edit the bubble; ``False`` means the message is not there any more."""
 +        if not self.message_id:
-+            return
++            return False
 +        try:
-+            await self.adapter.edit_message(
++            result = await self.adapter.edit_message(
 +                chat_id=self.source.chat_id, message_id=str(self.message_id), content=text,
 +            )
 +        except Exception as exc:
 +            logger.debug("DSH watch %s: bubble edit failed: %s", self.session_id, exc)
++            return False
++        # Adapters answer with a SendResult; an adapter that returns nothing has not failed.
++        return bool(getattr(result, "success", True))
 +
 +    def _bubble_text(self, header: str) -> str:
 +        with self.lock:
@@ -303,13 +416,15 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +                return {"status": "error", "error": "dsh_wait_session returned an unparseable payload"}
 +            status = str(payload.get("status") or "")
 +            if status == "timedOut":
++                self.saw_live = True
 +                continue
 +            if status in ("completed", "idle"):
-+                if not await self._settled():
++                settled = await self._settled(payload)
++                if settled is None:
 +                    # The wait followed a turn that ended only because another one -- the
 +                    # prompt we are watching, often -- had already been queued behind it.
 +                    continue
-+                return payload
++                return settled
 +            return {
 +                "status": "error",
 +                "error": payload.get("note") or f"dsh_wait_session reported {status or 'no status'}",
@@ -317,14 +432,44 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +            }
 +        return {"status": "error", "error": f"watched for more than {self.config['max_hours']}h"}
 +
-+    async def _settled(self) -> bool:
-+        """A completed turn is only ours if the session does not start the next one right away."""
++    async def _settled(self, payload: dict) -> Optional[dict]:
++        """Whether this answer ends the work we watch: ``None`` keeps polling, a dict is final.
++
++        Two different questions hide behind ``completed``/``idle``:
++
++        * ``idle`` means no turn was running when we asked. A watch opened at ``tool.started``
++          exists before the Harness admits the prompt (``dsh_continue_session`` admits it just
++          after the call is dispatched), so an idle session proves nothing yet -- it gets a
++          grace window, and a turn that shows up inside it is the one to watch.
++        * ``completed`` means a turn ran and ended. It is only ours if the session does not hand
++          over to the next one right away; a queued prompt would otherwise end the bubble early.
++        """
++        if str(payload.get("status") or "") == "idle" and self.attach_grace and not self.saw_live:
++            deadline = time.monotonic() + self.attach_grace
++            while time.monotonic() < deadline:
++                await asyncio.sleep(3.0)
++                text, error = await asyncio.to_thread(self._poll_once, 5000)
++                if error is not None:
++                    return payload
++                found = _inner_payload(text) or {}
++                status = str(found.get("status") or "")
++                if status == "timedOut":
++                    self.saw_live = True
++                    return None
++                if status == "completed":
++                    # The prompt landed and its turn already ended while we waited.
++                    self.saw_live = True
++                    return found
++            return payload
 +        await asyncio.sleep(2.0)
 +        text, error = await asyncio.to_thread(self._poll_once, 5000)
 +        if error is not None:
-+            return True
-+        payload = _inner_payload(text) or {}
-+        return payload.get("status") != "timedOut"
++            return payload
++        found = _inner_payload(text) or {}
++        if found.get("status") == "timedOut":
++            self.saw_live = True
++            return None
++        return payload
 +
 +    def _poll_once(self, timeout_ms: Optional[int] = None):
 +        """One blocking ``dsh_wait_session`` on the shared MCP session. Returns ``(text, error)``."""
@@ -370,8 +515,21 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +    async def _finish(self, final: dict) -> None:
 +        elapsed = self._fmt_elapsed()
 +        failed = str(final.get("status") or "") == "error"
-+        await self._set_bubble(f"⚠️ DSH 监视中断 · {elapsed}" if failed else f"✅ DSH 完成 · {elapsed}")
-+        await self._wake(final, elapsed)
++        text = str(final.get("text") or "").strip()
++        ran = self.saw_live or self.actions or text
++        if failed:
++            header = _HEADER_BROKEN
++        elif ran:
++            header = _HEADER_DONE
++        else:
++            # The call never produced a turn (rejected session, bad argument): the model reports
++            # that error itself, and a ✅ here would claim work that never happened.
++            header = _HEADER_NOOP
++        await self._set_bubble(f"{header} · {elapsed}")
++        # No wake when nothing ever ran: a call the Harness rejected leaves no turn to report,
++        # and announcing an empty completion would be worse than staying quiet.
++        if self.wake and (ran or failed):
++            await self._wake(final, elapsed)
 +
 +    async def _wake(self, final: dict, elapsed: str) -> None:
 +        from gateway.wake import deliver_wake
@@ -406,14 +564,15 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +                )
 +
 +    async def _fail(self, exc: Exception) -> None:
-+        await self._set_bubble("⚠️ DSH 监视中断")
++        await self._set_bubble(_HEADER_BROKEN)
++        if not self.wake:
++            return
 +        with contextlib.suppress(Exception):
 +            await self._wake({"status": "error", "error": str(exc) or exc.__class__.__name__}, self._fmt_elapsed())
 +
 +    def _fmt_elapsed(self) -> str:
 +        seconds = int(max(0.0, time.monotonic() - self.started))
 +        return f"{seconds // 60}:{seconds % 60:02d}"
-Binary files a/gateway/__pycache__/dsh_watch.cpython-312.pyc and b/gateway/__pycache__/dsh_watch.cpython-312.pyc differ
 diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
 --- a/gateway/run_turn_progress.py	2026-12-08 15:54:44.608945860 +0800
 +++ b/gateway/run_turn_progress.py	2026-12-08 17:20:08.143232403 +0800
@@ -421,10 +580,10 @@ diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
          if event_type == "subagent.complete":
              self._progress_subagent_notice(preview, kwargs)
              return
-+        # A detached DSH run (`wait=false`) returns before its first tool call, so the progress
-+        # stream that would have carried it is already closed. Feed the started/completed pair to
-+        # the watcher: it remembers the prompt (the only human label a detached run has) and then
-+        # re-arms `dsh_wait_session` to report progress/completion into this chat.
++        # A DSH call can leave a turn running that this turn cannot see: `wait=false` returns
++        # before the first tool call, and a waiting call keeps the whole turn inside itself.
++        # Feed both lifecycle events to the session watcher -- it opens on `tool.started`
++        # (session id in the arguments) or adopts a detached run from its returned sessionId.
 +        if event_type in ("tool.started", "tool.completed"):
 +            from gateway import dsh_watch
 +            dsh_watch.observe_tool_event(self, event_type, tool_name, args, kwargs)
