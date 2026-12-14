@@ -131,7 +131,10 @@ let
       {
         pname = "dsh-runtime";
         inherit version;
-        nativeBuildInputs = [ upstreamPkgs.gnused ];
+        nativeBuildInputs = [
+          upstreamPkgs.gnused
+          upstreamPkgs.jq
+        ];
         # 装配包读 runtime 的 passthru 算 PATH（package.nix 的
         # `inherit (runtime.passthru) runtimeDeps`）：缺了就是 "attribute
         # 'runtimeDeps' missing"。直接沿用 installation 自己那份清单。
@@ -206,6 +209,64 @@ const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
         # 语法自检：注入的 import / const 一旦位置不对，这里立刻失败，
         # 而不是等运行期在启动路径上抛 SyntaxError。
         ${lib.getExe upstreamPkgs.nodejs-slim} --check "$ce"
+
+        # ── 补丁：pi-ai 的 catalog 补一条 `chat:gpt-6.3-astra` ──────────────
+        #
+        # 为什么只能在 catalog 里补：dsh 0.3.0-rc.1 的 RESPONSES_COMPAT_GATE 把
+        # `supportsAdditionalTools` / `supportsMidConvoSystemMessages` 标成 withhold
+        # （写进路由 compat 会让整条路由 INVALID_CONFIG），它们只能由 pi-ai 安装的
+        # catalog 按**模型**给出 —— `resolveModelCompat` 只在 catalog 条目存在且
+        # `base.api === api` 时合并 `base.compat`。而 catalog 按 **provider id** 查，
+        # 所以使用方必须落在内置路由 `openai` 上（`openai-responses` 是 api id，
+        # 不是 provider id）。
+        #
+        # 为什么补的是上游数据而不是自造：pi-ai 1.10.0 的 catalog 里已经有
+        # `chat:gpt-6.3-astra`，其 cost/容量/thinkingLevelMap/compat 与 1.9.0 的
+        # `chat:gpt-6.2-astra` 逐字相同（只有 id/name 不同），所以这里把 6.2 那条
+        # 复制成 6.3，等价于上游新增。
+        #
+        # 为什么不直接升 pi-ai：1.10.0 精确依赖 @earendil-works/pi-schema 与
+        # pi-telemetry 1.10.0，而 runtime 里两者都是 1.9.0；三者由上游 flake 的
+        # pnpm 锁捆绑，单换一个会让版本三件套不一致，收益只有这一条数据。
+        #
+        # 不碰 data/.manifest.json：全库只读它的 `generatedAt`（providers/all.js:66），
+        # 没有哈希校验。
+        piAiResponses="$out/node_modules/@earendil-works/pi-ai/dist/api/openai-responses.js"
+        piAiCatalog="$out/node_modules/@earendil-works/pi-ai/dist/providers/data/openai.json"
+        for f in "$piAiCatalog" "$piAiResponses"; do
+          [ -f "$f" ] || {
+            printf 'dsh-local: pi-ai layout changed, missing %s\n' "$f" >&2
+            exit 1
+          }
+        done
+        # 幂等：上游将来自带这条时跳过（源条目缺失则整个 jq 失败，绝不产出假条目）。
+        if ! jq -e '.["openai-responses"]["chat:gpt-6.3-astra"]' "$piAiCatalog" >/dev/null; then
+          jq '
+            .["openai-responses"] as $group
+            | ($group["chat:gpt-6.2-astra"]
+               // error("pi-ai catalog lost chat:gpt-6.2-astra; re-derive the gpt-6.3-astra entry from upstream pi-ai 1.10.0")) as $source
+            | .["openai-responses"]["chat:gpt-6.3-astra"] =
+                ($source | .id = "gpt-6.3-astra" | .name = "GPT-6.3 Astra")
+          ' "$piAiCatalog" > "$piAiCatalog.new"
+          mv "$piAiCatalog.new" "$piAiCatalog"
+        fi
+        jq -e '
+          .["openai-responses"]["chat:gpt-6.3-astra"]
+          | .id == "gpt-6.3-astra"
+            and .api == "openai-responses"
+            and .provider == "openai"
+            and .compat.supportsAdditionalTools == true
+            and .compat.supportsMidConvoSystemMessages == true
+        ' "$piAiCatalog" >/dev/null || {
+          printf 'dsh-local: pi-ai catalog entry gpt-6.3-astra is missing or lost its compat flags\n' >&2
+          exit 1
+        }
+        # 适配器必须真的消费那个开关（1.9.0 已读 model.compat.supportsAdditionalTools）；
+        # 上游哪天改了消费点，这里的补丁就不再产生效果，直接失败。
+        grep -q 'supportsAdditionalTools' "$piAiResponses" || {
+          printf 'dsh-local: pi-ai openai-responses adapter no longer reads supportsAdditionalTools\n' >&2
+          exit 1
+        }
       '';
 
   # ── 官方 + 可选 bundle：直接用上游打包好的那一套 ──────────────────────────
@@ -801,6 +862,28 @@ const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
     touch "$out"
   '';
 
+  # 咨询工具：`ask`（spawn 子级）/ `discuss`（fork 子级，继承已完成轮次）打到
+  # `ctx.subagents.startActivation`。存在的理由是**工具自己的 description 与
+  # guidance 承载「问更强模型」的语义** —— 官方 dsh-tool-subagent 的措辞写死在包里
+  # 且是委派语义（"offload … so it does not consume this conversation's context"），
+  # Config 又不出 `description`。用 `src` = 目录是为了带上 package.json 与 test.mjs；
+  # `patch = null`（默认）表示不产生顶层挂载行，挂不挂由 preset 决定。
+  toolConsult = mkBundle {
+    name = "dsh-tool-consult";
+    src = pluginsDir + "/consult";
+    meta.description = "Consultation tool (ask/discuss): a stronger model consulted through ctx.subagents.startActivation, with the description and consultation policy carried by the tool definition";
+  };
+
+  # 回归测试：假 ctx 驱动 apply()，覆盖 description/guidance 归属、spawn 与 fork 的
+  # 措辞差异、maxDepth 方向（1 才允许根委派）、execute 的参数转发与提示词组装、
+  # 非可继续后端拒绝、提供方后到与移除。
+  consultTest = upstreamPkgs.runCommand "dsh-tool-consult-test" {
+    nativeBuildInputs = [ upstreamPkgs.nodejs-slim ];
+  } ''
+    node ${toolConsult}/lib/node_modules/dsh-tool-consult/test.mjs
+    touch "$out"
+  '';
+
   # 两份 router preset 的私有文件。它们用 `./router-bootstrap-v34.mjs?v=88` 这类
   # 相对说明符互相引用（查询串是上游的缓存破坏标记），而 preset 的
   # `config.plugins[].name` **不经过** app-boot 的 anchorInsertedPluginNames
@@ -1383,6 +1466,7 @@ in
     toolAstGrep
     toolBones
     toolPiProcess
+    toolConsult
     toolPromptSuppress
     presetRouterStandard
     presetMyRouterStandard
@@ -1390,7 +1474,7 @@ in
   ];
 
   # 单包回归测试的入口（`nix build .#checks.x86_64-linux.dsh-pi-process`）。
-  inherit piProcessTest toolPiProcess webSearchRoute;
+  inherit consultTest piProcessTest toolConsult toolPiProcess webSearchRoute;
 
   # 分派逻辑的回归测试：假 ctx + 打桩 fetch，验证官方/relay 两条端点的选择与凭据就绪判断。
   webSearchRouteTest = upstreamPkgs.runCommand "dsh-web-search-route-test" {

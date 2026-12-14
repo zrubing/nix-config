@@ -25,18 +25,20 @@
 #       `run_in_background` call would hand the model a job id with no correct
 #       way to collect it. `process list` does show the job now, but the
 #       guidance would still be wrong; keep one background entry instead.
-#   + this file's rows (start_process background processes, ast_grep, and the
-#   pi-blackhole recall / observational memory / /blackhole* commands)
+#   + this file's rows: prompt-suppress (blank host sections this preset does
+#   not want), ast_grep, bones, pi-blackhole (recall / observational memory /
+#   /blackhole*), session_grep, and the consultation pair `ask` / `discuss`
+#   (dsh-tool-consult) with `agent-control` (send_message / list_agents /
+#   wait_agent / interrupt_agent).
 #
-# The FULL preset is the shipped `standard` plus these delta rows. `standard`
-# already ships agent-instructions, tool-web, tool-schedule,
-# skill-filesystem + tool-skill, command-compact and tool-result-pruner, so the
-# delta is only the three rows below and no row here shares an id with the
-# upstream file.
+# The shipped `delegation` group stays disabled (asserted in presets.nix): there
+# is no generic delegation, only the two consultation tools. No row here shares
+# an id with the upstream file, and the group's inner ids never mount while it
+# is disabled — which is why the consultation rows carry their own ids.
 #
-# Relationship to `my-ptc`: same three delta rows, different base. `ptc` is
-# `standard` + `tool-presentation` (the PTC SDK presentation); everything else
-# is identical (verified by diffing the two shipped preset files' plugin ids).
+# Relationship to `my-ptc` / `my-minimal`: they keep `tool-processes` +
+# ast_grep + blackhole, but neither mounts the consultation rows; `ask` /
+# `discuss` / `agent-control` exist only here.
 #
 # Preset id: the shipped root precedes the user root in discovery and an
 # earlier root wins a duplicate id, so a user-root directory named `standard`
@@ -127,3 +129,73 @@
 # 包由该 bundle 播种进 profile 的 node_modules，这里按绝对包名挂载。
 - id: tool-session-grep
   name: 'dsh-session-grep'
+
+# ── 咨询（ask / discuss）────────────────────────────────────────────────────
+#
+# 工具来自本地 bundle `dsh-tool-consult`（plugins/consult）。它存在的理由就是让
+# **description 与 guidance 由工具自己承载**：官方 `@deepseek-ai/dsh-tool-subagent`
+# 的措辞写死在包里且是委派语义（"offload … so it does not consume this conversation's
+# context"），Config 又不出 `description`，所以拿它当咨询工具时模型读到的动机是
+# 「省上下文」，不是「这个判断值得更高推理预算」。而另加一段 system prompt 也不行：
+# `ctx.systemPrompt.section()` 手写的段不会随工具消失而消失，工具一撤就成了幽灵指引。
+#
+# ask（spawn + my-minimal）：子级看不到本会话，模型必须把问题与证据重述完整；
+#   my-minimal 能跑 bash 自行核实。**它不是只读**——顾问能不能写文件由子级 preset
+#   决定，不由本插件决定，policy 只做软约束。
+# discuss（fork）：子级继承本 preset 与已完成轮次，用于设计讨论；fork 不接受
+#   agentPreset，所以它的工具面等于 my-standard（同样不是只读）。
+#
+# 两个实例共用一段 guidance（`section: tool:consult`），文本按当前作用域可解析的
+# 工具名派生；工具不挂 → 段不渲染。
+#
+# `maxDepth: 1` 不是随手填的：`resolveChildDepth` 算 `parentDepth + 1`，写 0 会连
+# **根 agent 自己**都禁止委派（DEPTH_EXCEEDED）。1 = 根能问、顾问（depth 1）不能再
+# 往下派；越界时插件还会在子级的 runtime context 里明说「不要在该深度调用」。
+#
+# `agentOptions` 静态钉死路由（不写 `modelSelection`）：宿主未挂
+# `/model-selection-settings` 时，模型自选的路由会被 `MODEL_ROUTE_NOT_ALLOWED` 拒掉；
+# 静态配置则在创建子级前只做路由可用性预检。换模型改这里一行。
+#
+# 顾问跑 gpt-6.3-astra，走内置 catalog 路由 `openai`（profile 行里把端点重定向到
+# relay 网关，modelOverrides 把窗口钉回实测的 1.05M）。它对应的 model 是
+# `openai-responses` 协议：系统提示词作为 input 里的 developer 项发出、不进缓存断点。
+#
+# 为什么必须是 catalog 路由而不是自定义 route：`supportsAdditionalTools` /
+# `supportsMidConvoSystemMessages` 在 dsh 0.3.0-rc.1 是 withheld compat，只能由
+# pi-ai 安装的 catalog 按**模型**给出，而 catalog 按 **provider id** 查 ——
+# 自定义 id（如 relay-responses）永远查不到，写进 compat 反而让整条路由
+# INVALID_CONFIG（`assertOfferedCompatFields`，lib/index.js:720）。
+# 1.9.0 的 catalog 缺 `chat:gpt-6.3-astra`，由 pkgs/dsh-local 的 runtimePatched
+# 从上游 1.10.0 的同一份数据补进来；`openai-responses` 适配器 1.9.0 已消费该开关。
+#
+# 续聊不由本插件提供：`send_message` 来自下面的 `agent-control`
+# （@deepseek-ai/dsh-tool-subagent-control），按子级树内的名字寻址，名字就是工具
+# 返回值里的 `started ask <name>`。保留 interrupt（不写 config）——它既是失控顾问的
+# 刹车，也是「可以稍后继续对话」这条提示的唯一显式线索。
+- id: agent-control
+  name: '@deepseek-ai/dsh-tool-subagent-control'
+
+- id: ask
+  name: 'dsh-tool-consult'
+  config:
+    toolName: ask
+    provider: spawn
+    agentPreset: my-minimal
+    maxDepth: 1
+    agentOptions:
+      provider: openai
+      model: gpt-6.3-astra
+      reasoningEffort: max
+      maxTokens: 16000
+
+- id: discuss
+  name: 'dsh-tool-consult'
+  config:
+    toolName: discuss
+    provider: fork
+    maxDepth: 1
+    agentOptions:
+      provider: openai
+      model: gpt-6.3-astra
+      reasoningEffort: max
+      maxTokens: 16000

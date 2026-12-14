@@ -32,7 +32,7 @@ in
       mode = "0600";
       content = ''
         # 默认模型：relay 网关的 GPT-6.3 Astra，走 Responses 协议（与 dsh 的
-        # relay-responses 路由同端点、同 key）。provider id 用 relay 而非
+        # catalog 路由 openai —— 同端点、同 key —— 同一个模型）。provider id 用 relay 而非
         # deepseek：网关不只服务 DeepSeek，沿用旧名字会让 `codex exec` 的
         # provider 行说谎。
         model = "gpt-6.3-astra"
@@ -54,7 +54,7 @@ in
         web_search = "live"
         # 模型清单：deepseek-flash / deepseek-v4-pro 留作回退；astra 条目的
         # 容量、档位、压缩阈值取自 modules/home/llm-routes/routes.nix 的
-        # relayResponses 条目。auto_compact_token_limit=250000 是刻意压低：
+        # relayModelMeta."gpt-6.3-astra" 条目。auto_compact_token_limit=250000 是刻意压低：
         # 默认按窗口 90% 压缩要长到约 945k，单次请求成本与尾延迟失控。
         model_catalog_json = "~/.codex/models.json"
 

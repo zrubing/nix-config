@@ -14,18 +14,28 @@
 let
   # pi-ai 与 dsh-llm-pi-ai 共用的思考档枚举。两侧渲染器都按它过滤。
   thinkingLevels = [ "off" "minimal" "low" "medium" "high" "xhigh" "max" ];
-  # compat 键集：openai-completions 的全部键 + openai-responses 用到的键
-  # （promptCacheKeyMode / supportsMaxOutputTokens / 延迟工具声明，见 pi-ai 的
+  # compat 键集：openai-completions 的全部可配键 + openai-responses 的**可配**键
+  # （promptCacheKeyMode / supportsMaxOutputTokens，见 pi-ai 的
   # RESPONSES_COMPAT_GATE）。白名单只防手写 typo，因此不按 api 分表 ——
   # dsh 的 provider 级与模型级两个 emitter 都拿它过滤，按 api 拆表会把
   # 「这条 route 用哪种协议」的事实复制到 emitter 里。
+  #
+  # 刻意不收 `supportsAdditionalTools` / `supportsMidConvoSystemMessages`：
+  # dsh 0.3.0-rc.1 的 RESPONSES_COMPAT_GATE 把这两个键标成 `withhold`
+  # （「not configurable here: pi-ai's installed catalog sets it for the vendors
+  # that need it, so name that provider as the route instead」），
+  # `assertOfferedCompatFields()` 在每次构建路由请求时都跑，写进 route/model
+  # compat 会让**整条路由任何请求都失败**（LlmError: INVALID_CONFIG）。
+  # 要这两个能力只能让 catalog 给：provider id 用 catalog 的
+  # `openai-responses`（省略 `api`、只覆盖 baseURL）**且** model id 必须命中
+  # catalog 里带该 compat 的条目（`gpt-6-astra` / `gpt-6.2-astra` …）；
+  # 自定义 model id（如网关的 `gpt-6.3-astra`）拿不到，详见
+  # sandbaseai/deepseek-harness-handbook 的 custom-provider-catalog-collision。
   compatKeys = [
     "thinkingFormat"
     "supportsReasoningEffort"
     "supportsDeveloperRole"
     "supportsStore"
-    "supportsMidConvoSystemMessages"
-    "supportsAdditionalTools"
     "maxTokensField"
     "requiresReasoningContentOnAssistantMessages"
     "chatTemplateKwargs"
@@ -324,7 +334,7 @@ let
   };
 in
 {
-  inherit thinkingLevels compatKeys deepseekRelayModelMeta opencodeFreeModelMeta modelLock;
+  inherit thinkingLevels compatKeys deepseekRelayModelMeta relayModelMeta opencodeFreeModelMeta modelLock;
 
   # opencode-go 的免费档：同一网关、同一把 key，`-free` 后缀单独成路由。
   # 清单同样由锁文件给 id，元数据在这里（取自 models.dev 的 opencode slice，
@@ -406,11 +416,18 @@ in
   # models.lock.json，并补一条 autosync 描述符（见 pkgs/dsh-local 的
   # deepseek-relay 行）—— 那一步会给每条新 id 触发「缺元数据」的求值报错。
   #
-  # gpt-6.3-astra 不在本表：它走 relayResponses（openai-responses）。dsh 的
-  # provider schema 只有 provider 级 `api`（modelFields 里没有 api/baseURL），
-  # 一条 route 只能是一种协议，而本表另外四个模型（gemini / claude ×2 / minimax）
-  # 的 capabilities 是按 chat 探测的 —— 所以协议拆分只能靠拆 route，不能让
-  # 单个模型例外。
+  # gpt-6.3-astra 不在本表：它走内置 catalog 路由 `openai`（profile 行里的
+  # modelOverrides）。dsh 的 provider schema 只有 provider 级 `api`（modelFields
+  # 里没有 api/baseURL），一条 route 只能是一种协议，而本表另外四个模型
+  # （gemini / claude ×2 / minimax）的 capabilities 是按 chat 探测的 —— 所以
+  # 协议拆分只能靠拆 route，不能让单个模型例外。
+  #
+  # 为什么 astra 挂在 catalog 路由而不是自定义 route：pi-ai 的
+  # `supportsAdditionalTools` / `supportsMidConvoSystemMessages` 是 withheld
+  # compat（只能来自 catalog 模型条目，且按 provider id 查），`relay-responses`
+  # 这种自定义 id 永远拿不到，写进路由还会 INVALID_CONFIG。catalog 目录条目
+  # `chat:gpt-6.3-astra` 由 pkgs/dsh-local 的 runtimePatched 从上游 1.10.0 搬进
+  # 1.9.0；窗口仍按网关实测的 1.05M 在 profile 行钉住。
   relay = {
     name = "relay";
     displayName = "Relay";
@@ -440,58 +457,6 @@ in
       })
       (relayModelMeta."minimax-m4" // {
         id = "minimax-m4";
-      })
-    ];
-  };
-
-  # relay 的 Responses 变体：同一网关、同一把 key、同一个模型，只换协议。
-  #
-  # 为什么需要它：GPT-6.2 起 Responses API 把顶层 instructions 渲染到 input 之后，
-  # 落在缓存断点之外 —— 那些 token 既不写缓存也不读缓存（OpenAI 文档的
-  # keep-prefix-unchanged 一节，多个 harness 已复现）。pi-ai 的 openai-responses
-  # 适配器根本不发 instructions 字段：system 走 input 里的 developer 项。而走
-  # chat/completions 时「system → instructions」的搬运发生在网关侧，客户端无法
-  # 干预，这就是同一网关下 relay 的 astra 命中不了缓存、relay-responses 能的原因。
-  #
-  # 模型级 compat 必须清空：relayModelMeta 里的 thinkingFormat / maxTokensField /
-  # supportsReasoningEffort 都是 openai-completions 专有键，responses 侧会被
-  # RESPONSES_COMPAT_GATE 丢弃或直接 400。provider 级只留门里 offer 的键。
-  #
-  # 延迟工具声明（2026-12-14 实测）：MCP 中途加载的工具改成 input 里的
-  # `additional_tools` 项，顶层 tools 数组不再随 load_tools 变化 —— 工具声明
-  # 位于 prompt 最前，改数组会让整段前缀缓存失效。dsh 侧只有看到
-  # supportsMidConvoSystemMessages 才会把 system prompt / 工具增量记进
-  # transcript（toolUpdate=addition-only、systemPromptUpdate=in-history），
-  # 再配合 supportsAdditionalTools 让 pi-ai 渲染 additional_tools。
-  # 网关实测：该 item 与中途 developer 消息都 200，模型能调用加载的工具；
-  # 追加用户消息后 cached_tokens=1280，中途加工具只丢一次、下一轮恢复命中。
-  #
-  # 本路由是 gpt-6.3-astra 的**唯一**声明：relay 里那份已删除，选择器不再出现
-  # 两条同名模型。代价是 chat 协议下没有 astra —— 要回退就把 relay 的 models
-  # 里补回 `(relayModelMeta."gpt-6.3-astra" // { id = "gpt-6.3-astra"; })`。
-  relayResponses = {
-    name = "relay-responses";
-    displayName = "Relay (Responses)";
-    api = "openai-responses";
-    apiKeyEnv = "RELAY_API_KEY";
-    baseURLEnv = "DEEPSEEK_RELAY_BASE_URL";
-    # 网关不一定实现 Responses 的 websocket 续传（pi-ai 的 transport: auto 会先试
-    # websocket-cached）；sse 是唯一有实测保证的传输。
-    transport = "sse";
-    compat = {
-      promptCacheKeyMode = "enabled";
-      supportsMaxOutputTokens = true;
-      supportsMidConvoSystemMessages = true;
-      supportsAdditionalTools = true;
-    };
-    reasoning = "xhigh";
-    models = validate "relay-responses" [
-      ((builtins.removeAttrs relayModelMeta."gpt-6.3-astra" [ "compat" ]) // {
-        id = "gpt-6.3-astra";
-        # 两个 provider 下是同一个模型 id，元数据也同一份 —— 名字必须在这里分开，
-        # 否则模型选择器里出现两条一模一样的 "GPT-6.3 Astra"，只能靠 provider 名
-        # （Relay vs Relay (Responses)）去猜哪条走 Responses。
-        name = "GPT-6.3 Astra (Responses)";
       })
     ];
   };

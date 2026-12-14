@@ -423,11 +423,13 @@
       # 只引用 pi-process 一个 bundle（惰性求值，其余包不构建）。
       packages.x86_64-linux = (snowfall.packages.x86_64-linux or { }) // {
         dsh-tool-pi-process = dshLocalForTests.toolPiProcess;
+        dsh-tool-consult = dshLocalForTests.toolConsult;
         dsh-web-search-route = dshLocalForTests.webSearchRoute;
         dsh-search-mcp = dshSearchMcp.package;
       };
       checks.x86_64-linux = (snowfall.checks.x86_64-linux or { }) // {
         dsh-pi-process = dshLocalForTests.piProcessTest;
+        dsh-consult = dshLocalForTests.consultTest;
         dsh-web-search-route = dshLocalForTests.webSearchRouteTest;
         dsh-search-mcp = dshSearchMcp.test;
 

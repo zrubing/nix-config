@@ -1,0 +1,15 @@
+{
+  "name": "dsh-tool-consult",
+  "version": "0.1.0",
+  "description": "Consultation tool: ask/discuss a stronger model through ctx.subagents.startActivation, with the description and the consultation policy carried by the tool definition itself.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "license": "MIT",
+  "scripts": {
+    "test": "node test.mjs"
+  }
+}

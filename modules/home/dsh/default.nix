@@ -742,10 +742,6 @@ let
   deepseekRelayRoute = llmRoutes.deepseekRelay;
   # relay：同一网关、另一把按模型授权的令牌（gemini + claude 三家共用）
   relayRoute = llmRoutes.relay;
-  # relay 的 Responses 变体：同网关同 key，只把 gpt-6.3-astra 换成
-  # openai-responses（system 进 input 的 developer 项，而不是顶层 instructions）。
-  # 动机见 routes.nix 的 relayResponses 注释。
-  relayResponsesRoute = llmRoutes.relayResponses;
   # nvidia-nim adapter 与本文件的 emitter 共用同一套级别枚举
   inherit (llmRoutes) thinkingLevels;
 
@@ -1216,21 +1212,6 @@ let
           reasoning: ${relayRoute.reasoning}
           models:
   ${routeModelsYaml relayRoute}
-        # relay-responses：同一网关、同一把 key，只把 gpt-6.3-astra 走 Responses。
-        # 为什么协议是修缓存的那个变量：chat 路径下「system → 顶层 instructions」
-        # 的搬运发生在网关侧；responses 路径由 pi-ai 直接把 system 放进 input 的
-        # developer 项，落在 GPT-6.2+ 仍然会缓存的位置。
-        # transport 钉 sse：pi-ai 的 auto 会先试 websocket 续传，网关不一定实现。
-        relay-responses:
-          apiKeyEnv: ${relayResponsesRoute.apiKeyEnv}
-          displayName: ${relayResponsesRoute.displayName}
-          api: ${relayResponsesRoute.api}
-          baseURL: "${relayBaseUrlPlaceholder}"
-          transport: ${relayResponsesRoute.transport}
-  ${routeCompatYaml relayResponsesRoute}
-          reasoning: ${relayResponsesRoute.reasoning}
-          models:
-  ${routeModelsYaml relayResponsesRoute}
         # opencode-go 是 pi-ai 内置 catalog 路由（OpenCode Go 网关，
         # 含 deepseek-v4-pro/flash、glm-5.2、kimi-k3、qwen3.7 等模型），
         # 认证环境变量 OPENCODE_API_KEY 与 jojo home 注入一致。
@@ -1350,9 +1331,20 @@ let
         # 两者同配会被 dsh 拒载。
         openai:
           baseURL: "${relayBaseUrlPlaceholder}"
+          # 网关不一定实现 Responses 的 websocket 续传（pi-ai 的 transport: auto 会先试
+          # websocket-cached）；sse 是唯一有实测保证的传输。astra 现在走这条路由。
+          transport: sse
           modelOverrides:
             gpt-5.6-sol:
               contextWindow: 272000
+            # gpt-6.3-astra：compat（含 withheld 的 supportsAdditionalTools /
+            # supportsMidConvoSystemMessages）与思考档来自 pi-ai catalog 条目
+            # `chat:gpt-6.3-astra` —— 1.9.0 没有它，由 pkgs/dsh-local 的
+            # runtimePatched 从上游 1.10.0 的同一份数据搬进来；只能挂在 catalog
+            # 路由 `openai` 下（catalog 按 provider id 查）。容量按网关实测钉回
+            # 1.05M：catalog 记的 272000 是计费分档边界，不是真实窗口。
+            gpt-6.3-astra:
+              contextWindow: 1050000
   '';
 
   # 压缩策略行（compaction-basic）。阈值本身声明在 routes.nix 的模型元数据里，
@@ -1368,7 +1360,6 @@ let
   compactionTargets = [
     { provider = "deepseek-relay"; route = deepseekRelayRoute; }
     { provider = "relay"; route = relayRoute; }
-    { provider = "relay-responses"; route = relayResponsesRoute; }
   ];
   compactionPolicies = lib.concatMap (
     target:
@@ -1384,7 +1375,20 @@ let
         retainTokens = m.compactionRetainTokens or (m.compactionThresholdTokens / 6);
       }
     ) target.route.models
-  ) compactionTargets;
+  ) compactionTargets
+  # astra 挂在 catalog 路由 `openai` 上（不是 routes.nix 声明的 route），阈值仍取自
+  # relayModelMeta 的单一事实源：250k 阈值 / 40k retain。
+  ++ lib.optional (llmRoutes.relayModelMeta ? "gpt-6.3-astra") (
+    let
+      m = llmRoutes.relayModelMeta."gpt-6.3-astra";
+    in
+    {
+      provider = "openai";
+      model = "gpt-6.3-astra";
+      thresholdRatio = m.compactionThresholdTokens * 1.0 / m.contextWindow;
+      retainTokens = m.compactionRetainTokens;
+    }
+  );
   # 空策略时不产出这一行：多一个空 modelPolicies 的 compaction-basic 行只会
   # 让人误以为哪里配了东西。
   compactionRows = pkgs.writeText "dsh-compaction-rows.json" (
