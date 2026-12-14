@@ -57,6 +57,20 @@ let
     ];
     text = builtins.readFile ./wechat-image.sh;
   };
+
+  # 反方向：微信（X11）读 CLIPBOARD 贴图，而卫星的 Wayland→X11 桥接与聚焦时序绑定，
+  # Wayland 里截图后切到微信时它往往还停在上一代 selection 上。脚本头部有完整实测。
+  imageToX11Bridge = pkgs.writeShellApplication {
+    name = "clipboard-image-to-x11";
+    runtimeInputs = [
+      pkgs.wl-clipboard
+      pkgs.xclip
+      pkgs.coreutils
+      pkgs.util-linux
+      pkgs.gnugrep
+    ];
+    text = builtins.readFile ./image-to-x11.sh;
+  };
 in
 {
   options.${namespace}.clipboard = with types; {
@@ -67,6 +81,18 @@ in
 
       微信 Linux 4.x 复制图片时只写缓存文件路径，不写像素，导致浏览器 / Feishu /
       GIMP 等按 image/png 取数据的目标 Ctrl+V 无反应，剪贴板历史里也只有一条路径。
+    '';
+
+    imageToX11 = mkBoolOpt true ''
+      在 X11 的 CLIPBOARD 上维护一个活着的数据 owner，让微信等 X11 程序能粘贴
+      Wayland 侧复制的内容（图片、文件 URI、文本，按 image/png > text/uri-list >
+      text 的优先级挑一个）。
+
+      xwayland-satellite 0.8.3 的 Wayland→X11 剪贴板桥接走 wl_data_device，只有
+      「X11 窗口持有键盘焦点」的那次 selection 才有 data_offer：在 Wayland 里截图、
+      切到微信、Ctrl+V 时，卫星手里要么是上一代的 MIME 列表（refused），要么是已失效
+      的 offer（0 字节），微信因此认为剪贴板里没有图片。本服务绕过卫星，用 xclip 在
+      X11 侧持有同一份字节。
     '';
 
     previewHeight = mkOption {
@@ -121,6 +147,24 @@ in
         // {
           Service = {
             ExecStart = "${wlPasteBin} --type text/uri-list --watch ${lib.getExe wechatImageBridge}";
+            Restart = "always";
+            RestartSec = 2;
+          };
+        }
+      );
+
+      # 同样用 wl-paste --watch（data-control，不需要焦点）：Wayland 一复制内容，
+      # X11 侧立刻出现一个活着的 owner，微信粘贴不再依赖卫星转发。
+      # 不带 --type 是刻意的：--type 只会为匹配的那一类触发，纯图片复制和纯文本复制
+      # 需要同一个回调，类型由脚本自己按优先级挑。
+      image-to-x11 = mkIf cfg.imageToX11 (
+        sessionUnit "Mirror Wayland clipboard onto the X11 CLIPBOARD"
+        // {
+          Service = {
+            ExecStart = "${wlPasteBin} --watch ${lib.getExe imageToX11Bridge}";
+            # DISPLAY 不在 systemd user 环境里（只有 WAYLAND_DISPLAY），与 fcitx5 /
+            # wayle / noctalia 等单元一样显式写成 :0（卫星固定跑在 :0）。
+            Environment = [ "DISPLAY=:0" ];
             Restart = "always";
             RestartSec = 2;
           };
