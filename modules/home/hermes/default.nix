@@ -263,7 +263,13 @@ in
         ];
         Requires = [ "hermes-config.service" ];
       };
-      Install.WantedBy = [ "default.target" ];
+      # Requires= 只把 config 的 stop 传播过来，不传播 start：home-manager activation
+      # 对变更过的单元先 stop 再 start，只换模型时（config 的 Environment 带
+      # HERMES_MODEL）config 变了、gateway 的单元没变，gateway 被 Requires 连带停掉
+      # 就再没人拉起。挂到 config 的 .wants 下，config 每次启动都把 gateway 带起来；
+      # gateway 又 After config，没有环。手动 `systemctl --user restart hermes-config`
+      # 也因此会顺带重启 gateway（它需要在新 config.yaml 上重新读配置）。
+      Install.WantedBy = [ "default.target" "hermes-config.service" ];
       Service = {
         Type = "simple";
         ExecStart = "${hermesWrapped}/bin/hermes gateway run";
