@@ -38,6 +38,11 @@ in
         # （见 modules/home/hermes）。只给 jojo：extraOptions 同时喂给 hiar，
       # 两个 gateway 会用同一个 bot token 抢同一个 Telegram 更新。
         internal.modules.hermes.enable = true;
+        # 默认模型取 relay 的 gpt-6.3-astra（1.05M ctx / 128k out，支持 low..max 五档
+        # reasoning）。运行期 `/model` 可临时切换，`hermes-config` 重启会回到这里；
+        # 改回 deepseek-flash 只动这一行。价格档 8/40 USD per 1M，明显高于
+        # deepseek-flash，Telegram 侧高频使用时要留意。
+        internal.modules.hermes.model = "relay/gpt-6.3-astra";
         # BrowserOS Neo 的 help 事件 → Telegram；走 ali ET 到本机的
         # neo-preview 代理（10.144.200.3:9212），只在确实有待接管请求时发。
         internal.modules.neo-help-notify.enable = true;

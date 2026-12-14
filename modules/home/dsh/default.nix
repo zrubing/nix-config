@@ -1201,7 +1201,7 @@ let
         # activation 一次替换所有实例（见 home.activation.dshProfileProviders）。
         # 模型清单是 routes.nix 里的
         # 字面声明（gemini-4-carbon / claude-opus-5-5 / claude-fable-5-2 /
-        # minimax-m4），不跟 models.lock.json 对账；要跟随网关清单再补
+        # minimax-m4 / gpt-6.3-astra），不跟 models.lock.json 对账；要跟随网关清单再补
         # autosync 描述符。
         relay:
           apiKeyEnv: ${relayRoute.apiKeyEnv}

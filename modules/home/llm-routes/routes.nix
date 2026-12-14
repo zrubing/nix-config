@@ -231,6 +231,31 @@ let
         cacheWrite = 0;
       };
     };
+    # models.dev openrouter slice（2026-12-11 发布）：1.05M ctx / 128k output；
+    # effort low..max（无 minimal/off）。走 OpenAI 兼容层，max_tokens 对推理模型
+    # 已废弃，这里用 max_completion_tokens。
+    "gpt-6.3-astra" = {
+      name = "GPT-6.3 Astra";
+      contextWindow = 1050000;
+      maxTokens = 128000;
+      input = [ "text" "image" ];
+      reasoningEfforts = {
+        low = "low";
+        medium = "medium";
+        high = "high";
+        xhigh = "xhigh";
+        max = "max";
+      };
+      compat = openaiCompat // {
+        maxTokensField = "max_completion_tokens";
+      };
+      cost = {
+        input = 8;
+        output = 40;
+        cacheRead = 0.4;
+        cacheWrite = 10;
+      };
+    };
   };
   opencodeFreeModelMeta = {
     "minimax-m3.1-flash-free" = {
@@ -345,7 +370,7 @@ in
   # 的差别只剩模型清单：
   #
   # 非 catalog 路由：pi-ai 没有这些 id 的内置条目，能力元数据只能在这里声明。
-  # 模型集合是**字面清单**而不是锁文件：本轮只要这四个 id（网关里还有
+  # 模型集合是**字面清单**而不是锁文件：本轮只要这五个 id（网关里还有
   # gemini-4-argon、gemini-3.x、gpt-*、qwen*、kimi-* 等）。要跟随网关清单时再迁到
   # models.lock.json，并补一条 autosync 描述符（见 pkgs/dsh-local 的
   # deepseek-relay 行）—— 那一步会给每条新 id 触发「缺元数据」的求值报错。
@@ -378,6 +403,9 @@ in
       })
       (relayModelMeta."minimax-m4" // {
         id = "minimax-m4";
+      })
+      (relayModelMeta."gpt-6.3-astra" // {
+        id = "gpt-6.3-astra";
       })
     ];
   };
