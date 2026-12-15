@@ -78,7 +78,7 @@ let
             sys.exit("no SKILL.md under " + str(src))
 
         seen = set()
-    existing = {
+        existing = {
             s["name"]: s["id"]
             for s in json.loads(run("skill", "list", "--output", "json") or "[]")
         }
