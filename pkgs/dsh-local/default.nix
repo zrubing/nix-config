@@ -866,21 +866,24 @@ const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
     touch "$out"
   '';
 
-  # 咨询工具：`ask`（spawn 子级）/ `discuss`（fork 子级，继承已完成轮次）打到
-  # `ctx.subagents.startActivation`。存在的理由是**工具自己的 description 与
-  # guidance 承载「问更强模型」的语义** —— 官方 dsh-tool-subagent 的措辞写死在包里
-  # 且是委派语义（"offload … so it does not consume this conversation's context"），
-  # Config 又不出 `description`。用 `src` = 目录是为了带上 package.json 与 test.mjs；
-  # `patch = null`（默认）表示不产生顶层挂载行，挂不挂由 preset 决定。
+  # 对话式咨询工具：单一 `ask` 实例走 `ctx.subagents.startActivation`
+  # （`delivery: 'caller'`，同步等待首轮），后续按 thread 经 `sendMessage` +
+  # `subagent/end` 续聊同一子会话；工具 description/guidance 承载「和更强模型
+  # 同事多轮对话」的语义（顾问逐轮回应、父侧核验/质问/追问）。官方
+  # dsh-tool-subagent 的措辞写死在包里且是委派语义（"offload … so it does not
+  # consume this conversation's context"），Config 又不出 `description`。
+  # 用 `src` = 目录是为了带上 package.json 与 test.mjs；`patch = null`（默认）
+  # 表示不产生顶层挂载行，挂不挂由 preset 决定。
   toolConsult = mkBundle {
     name = "dsh-tool-consult";
     src = pluginsDir + "/consult";
-    meta.description = "Consultation tool (ask/discuss): a stronger model consulted through ctx.subagents.startActivation, with the description and consultation policy carried by the tool definition";
+    meta.description = "Conversational synchronous thread consultation tool (ask): blocks on the first subagent activation result, continues the same child session by thread id through sendMessage + subagent/end, with multi-turn dialogue framing on both sides";
   };
 
-  # 回归测试：假 ctx 驱动 apply()，覆盖 description/guidance 归属、spawn 与 fork 的
-  # 措辞差异、maxDepth 方向（1 才允许根委派）、execute 的参数转发与提示词组装、
-  # 非可继续后端拒绝、提供方后到与移除。
+  # 回归测试：假 ctx 驱动 apply()，覆盖对话 framing/guidance 归属、spawn 与 fork 的
+  # 措辞差异、maxDepth 方向（1 才允许根委派）、首轮 caller delivery 返回
+  # {thread, reply}、续聊 resolveName+sendMessage+匹配 subagent/end、参数校验、
+  # 失败映射、取消路径、非可继续后端拒绝、提供方后到与移除。
   consultTest = upstreamPkgs.runCommand "dsh-tool-consult-test" {
     nativeBuildInputs = [ upstreamPkgs.nodejs-slim ];
   } ''

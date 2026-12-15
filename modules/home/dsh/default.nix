@@ -1345,7 +1345,7 @@ let
   # 后端行（my-* 用 blackhole-compact，router-standard 用 compaction-basic）。
   # 不能写在 profile 根层的 compaction-basic 行：web-app 把根行标成 disabled，
   # agent preset 又用 blackhole-compact 替换 shipped 行，根层 patch 打不到实际
-  # 运行的插件，模型策略会静默失效（2026-12-14 实测 ask/discuss 会话）。
+  # 运行的插件，模型策略会静默失效（2026-12-14 实测 ask 会话）。
   compactionTargets = [
     { provider = "deepseek-relay"; route = deepseekRelayRoute; }
   ];

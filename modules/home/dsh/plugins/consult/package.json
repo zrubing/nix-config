@@ -1,7 +1,7 @@
 {
   "name": "dsh-tool-consult",
   "version": "0.1.0",
-  "description": "Consultation tool: ask/discuss a stronger model through ctx.subagents.startActivation, with the description and the consultation policy carried by the tool definition itself.",
+  "description": "Conversational synchronous thread consultation tool: talk through a problem with a stronger-model advisor across turns on one local continuable subagent, with multi-turn dialogue framing on both sides and { thread, reply } results.",
   "type": "module",
   "main": "index.js",
   "exports": {

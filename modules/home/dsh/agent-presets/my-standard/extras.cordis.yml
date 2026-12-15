@@ -27,18 +27,18 @@
 #       guidance would still be wrong; keep one background entry instead.
 #   + this file's rows: prompt-suppress (blank host sections this preset does
 #   not want), ast_grep, bones, pi-blackhole (recall / observational memory /
-#   /blackhole*), session_grep, and the consultation pair `ask` / `discuss`
-#   (dsh-tool-consult) with `agent-control` (send_message / list_agents /
+#   /blackhole*), session_grep, the conversational consultation tool `ask`
+#   (dsh-tool-consult), and `agent-control` (send_message / list_agents /
 #   wait_agent / interrupt_agent).
 #
 # The shipped `delegation` group stays disabled (asserted in presets.nix): there
-# is no generic delegation, only the two consultation tools. No row here shares
-# an id with the upstream file, and the group's inner ids never mount while it
-# is disabled — which is why the consultation rows carry their own ids.
+# is no generic delegation, only the single consultation tool `ask`. No row here
+# shares an id with the upstream file, and the group's inner ids never mount
+# while it is disabled — which is why the consultation rows carry their own ids.
 #
 # Relationship to `my-ptc` / `my-minimal`: they keep `tool-processes` +
 # ast_grep + blackhole, but neither mounts the consultation rows; `ask` /
-# `discuss` / `agent-control` exist only here.
+# `agent-control` exist only here.
 #
 # Preset id: the shipped root precedes the user root in discovery and an
 # earlier root wins a duplicate id, so a user-root directory named `standard`
@@ -130,7 +130,7 @@
 - id: tool-session-grep
   name: 'dsh-session-grep'
 
-# ── 咨询（ask / discuss）────────────────────────────────────────────────────
+# ── 对话式咨询（ask）────────────────────────────────────────────────────────
 #
 # 工具来自本地 bundle `dsh-tool-consult`（plugins/consult）。它存在的理由就是让
 # **description 与 guidance 由工具自己承载**：官方 `@deepseek-ai/dsh-tool-subagent`
@@ -139,14 +139,20 @@
 # 「省上下文」，不是「这个判断值得更高推理预算」。而另加一段 system prompt 也不行：
 # `ctx.systemPrompt.section()` 手写的段不会随工具消失而消失，工具一撤就成了幽灵指引。
 #
-# ask（spawn + my-minimal）：子级看不到本会话，模型必须把问题与证据重述完整；
+# 只挂一个工具 `ask`（spawn + my-minimal）：子级看不到本会话，首轮给紧凑目标/
+#   约束/证据指针，续轮用 thread 只发 delta；顾问保留 thread 自己的完整历史。
 #   my-minimal 能跑 bash 自行核实。**它不是只读**——顾问能不能写文件由子级 preset
 #   决定，不由本插件决定，policy 只做软约束。
-# discuss（fork）：子级继承本 preset 与已完成轮次，用于设计讨论；fork 不接受
-#   agentPreset，所以它的工具面等于 my-standard（同样不是只读）。
 #
-# 两个实例共用一段 guidance（`section: tool:consult`），文本按当前作用域可解析的
-# 工具名派生；工具不挂 → 段不渲染。
+# 不再挂第二个 `discuss`（fork）入口：`ask` / `discuss` 不是「开始 vs 继续」，
+# 而是两种不同的首轮上下文来源；两个工具并存会让模型新建第二个子会话而不是续聊。
+# fork 只是创建时的历史种子，续聊统一靠同一 thread。
+#
+# 工具是同步 thread：首轮 `delivery: 'caller'` 等 activation.result 返回
+# `{ thread, reply }`（不产生延迟 completion notice）；续聊传 `thread`，插件
+# resolveName + sendMessage 冷恢复同一子会话，等 `subagent/end` 拿本轮答复。
+# 顾问侧 prompt 以「多轮对话中的一轮」framing，父侧 guidance 要求核验/回应/
+# 追问；用户要求讨论或高影响决策时至少同 thread 再追问一轮再收敛。
 #
 # `maxDepth: 1` 不是随手填的：`resolveChildDepth` 算 `parentDepth + 1`，写 0 会连
 # **根 agent 自己**都禁止委派（DEPTH_EXCEEDED）。1 = 根能问、顾问（depth 1）不能再
@@ -168,10 +174,8 @@
 # 1.9.0 的 catalog 缺 `chat:gpt-6.3-astra`，由 pkgs/dsh-local 的 runtimePatched
 # 从上游 1.10.0 的同一份数据补进来；`openai-responses` 适配器 1.9.0 已消费该开关。
 #
-# 续聊不由本插件提供：`send_message` 来自下面的 `agent-control`
-# （@deepseek-ai/dsh-tool-subagent-control），按子级树内的名字寻址，名字就是工具
-# 返回值里的 `started ask <name>`。保留 interrupt（不写 config）——它既是失控顾问的
-# 刹车，也是「可以稍后继续对话」这条提示的唯一显式线索。
+# `agent-control` 行保留（list_agents / interrupt_agent / wait_agent / send_message）；
+# consult 的 thread 续聊不依赖它，主 agent 仍可用它观察/中断子级。
 - id: agent-control
   name: '@deepseek-ai/dsh-tool-subagent-control'
 
@@ -181,18 +185,6 @@
     toolName: ask
     provider: spawn
     agentPreset: my-minimal
-    maxDepth: 1
-    agentOptions:
-      provider: openai
-      model: gpt-6.3-astra
-      reasoningEffort: max
-      maxTokens: 16000
-
-- id: discuss
-  name: 'dsh-tool-consult'
-  config:
-    toolName: discuss
-    provider: fork
     maxDepth: 1
     agentOptions:
       provider: openai
