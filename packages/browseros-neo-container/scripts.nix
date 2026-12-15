@@ -152,6 +152,7 @@ let
       runtimeInputs = [
         pkgs.coreutils
         pkgs.util-linux
+        pkgs.jq
         pkgs.xauth
         pkgs.xvfb
         pkgs.x11vnc
@@ -172,9 +173,10 @@ let
         home_dir=/home/neo
         xdg_dir=/tmp/neo-xdg
         auth=/tmp/neo-xauth
+        downloads="$data/downloads"
 
         prepare() {
-          mkdir -p "$data/profile" "$data/browserclaw" "$data/downloads" \
+          mkdir -p "$data/profile" "$data/browserclaw" "$downloads" \
             "$data/tool-output" "$xdg_dir" "$home_dir" /tmp/.X11-unix
           # /tmp 本身也要 1777：Xvfb 由 uid 1000 启动，要在 /tmp 里写
           # .X<n>-lock；镜像层的 /tmp 可能被规范化成 0755（nix-snapshotter
@@ -182,6 +184,20 @@ let
           chmod 1777 /tmp /tmp/.X11-unix
           chown -R "$puid:$pgid" "$data" "$home_dir" "$xdg_dir"
           chmod 700 "$data" "$data/tool-output" "$xdg_dir"
+
+          # 下载必须落在挂载卷里，否则会写进容器可写层：宿主看不到，
+          # 容器重启即丢。两道约束，和上游 docker entrypoint 一致：
+          #   1) /home/neo/Downloads 软链到 $data/downloads，覆盖按 HOME
+          #      推导出的默认下载目录；
+          #   2) Chromium 受管策略固定 DownloadDirectory，避免复用的
+          #      profile 记住旧目录，或 Save As 弹窗把文件写到别处。
+          rm -rf "$home_dir/Downloads"
+          ln -sfn "$downloads" "$home_dir/Downloads"
+          mkdir -p /etc/chromium/policies/managed
+          jq -n --arg directory "$downloads" \
+            '{DownloadDirectory: $directory, PromptForDownloadLocation: false}' \
+            > /etc/chromium/policies/managed/neo-downloads.json
+          chmod 644 /etc/chromium/policies/managed/neo-downloads.json
 
           # 容器重启后 /tmp 可能还留着上一轮的 display 锁/套接字。
           rm -f "/tmp/.X''${display_short}-lock" "/tmp/.X11-unix/X''${display_short}"

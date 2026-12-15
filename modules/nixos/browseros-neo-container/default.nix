@@ -53,6 +53,8 @@
 # ── 数据 ──────────────────────────────────────────────────────────────
 # <dataDir>/{profile,browserclaw,downloads,tool-output}，默认 /var/lib/browseros-neo。
 # 目录由容器 entrypoint 自己建并 chown 到 PUID:PGID。
+# 下载经受管策略固定到 /data/downloads（宿主 <dataDir>/downloads），
+# /home/neo/Downloads 软链到同一目录，容器可写层里不留下载文件。
 {
   config,
   lib,
