@@ -1708,9 +1708,12 @@ in
 
       # 排在播种器之后：新加的 profile（superagent）第一次 switch 时目录还不存在，
       # 抢在 dshSyncProfiles 前面跑会让它这一轮拿不到 provider 行（下一轮才有）。
+      # 必须排在 sops-nix 之后：本脚本从 dsh.env 读端点与 dsh-mcp token，sops-nix
+      # activation 之前文件还是上一代的值，会渲染出过期配置。
       home.activation.dshProfileProviders = inputs.home-manager.lib.hm.dag.entryAfter [
         "writeBoundary"
         "dshSyncProfiles"
+        "sops-nix"
       ] ''
         template=${profilePatch}
         env_file=${lib.escapeShellArg (if cfg.envFile != null then cfg.envFile else "")}
@@ -1883,8 +1886,10 @@ in
       # 为什么放在 activation 而不是 unit 的 reloadTrigger：envFile 是 sops 的
       # 运行时产物，它的路径每次 switch 都变，systemd 的路径级触发器表达不了
       # 「内容变化」。
+      # 必须排在 sops-nix 之后：sops-nix activation 才把 rendered/dsh.env 切到新
+      # 一代；排在前面会读到切换前的旧文件，哈希不变就不重启，新 secret 不生效。
       home.activation.dshEnvGuard = lib.mkIf (cfg.envFile != null) (
-        inputs.home-manager.lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+        inputs.home-manager.lib.hm.dag.entryAfter [ "writeBoundary" "sops-nix" ] ''
           hash_state="$HOME/.dsh/.dsh-env-hash"
           env_file=${lib.escapeShellArg cfg.envFile}
           new_hash="$(${pkgs.coreutils}/bin/sha256sum "$env_file" 2>/dev/null | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
