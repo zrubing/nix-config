@@ -63,7 +63,12 @@ case "$mime" in
   *) target=$mime ;;
 esac
 
-wl-paste --type "$mime" >"$data.new" 2>/dev/null || exit 0
+# `wl-paste` 默认会在输出末尾追加一个换行，只有 `-n` 才原样输出。少了 `-n` 时，
+# 每经过一轮「Wayland -> xclip/X11 -> xwayland-satellite 镜像回 Wayland」，内容就
+# 多一个 `\n`：下面按内容 sha256 去重的签名每轮都会变，5 秒去重永远命不中，剪贴板
+# 被改成「原文 + 几十上百个换行」，并让 cliphist 被同一段文本的副本塞满。此时 Emacs
+# 的 `yank`（telega 里 C-y）经 `gui-selection-value` 读到的就是这份带一屏空白的文本。
+wl-paste -n --type "$mime" >"$data.new" 2>/dev/null || exit 0
 if [ ! -s "$data.new" ]; then
   rm -f "$data.new"
   exit 0
