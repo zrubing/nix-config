@@ -342,15 +342,19 @@ let
   dshProfiles = {
     web = {
       requiresWeb = true;
-      bundles = hostBundles ++ dshLocal.webBundles ++ [
-        webPermissionBundle
-        webConnectionBundle
-        presetDefaultBundle
-        # 内网免 token 的准入行。只对装了 web-app 的 profile 有意义：它 inject
-        # `connection` / `connection.authentication`，那两个服务由 web-app 的
-        # connection 行提供。
-        dshLocal.fenceOnlyAuth
-      ];
+      bundles =
+        hostBundles
+        ++ dshLocal.webBundles
+        ++ lib.optional cfg.plugins.dreaming.enable dshLocal.dshDreaming
+        ++ [
+          webPermissionBundle
+          webConnectionBundle
+          presetDefaultBundle
+          # 内网免 token 的准入行。只对装了 web-app 的 profile 有意义：它 inject
+          # `connection` / `connection.authentication`，那两个服务由 web-app 的
+          # connection 行提供。
+          dshLocal.fenceOnlyAuth
+        ];
     };
     headless.bundles = hostBundles;
     # multica runtime：与 headless 同一套 host bundle（provider 表、MCP、权限
@@ -1468,6 +1472,18 @@ in
         dsh over stdio JSON-RPC. It is a separate profile because ACP is an
         automation-only surface: no DSH presentation cards, plans, todos,
         terminal views, or session replay.
+      '';
+    };
+
+    plugins.dreaming.enable = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Add the @natgurlain/dsh-dreaming bundle to the web profile: cross-session
+        memory (transcripts / notes / wiki) with daily offline Dream consolidation,
+        stored under ~/.dsh/dreaming. Disable on hosts that already run another
+        memory provider (for example Hermes dreaming-memory) to avoid two
+        overlapping cross-session memory systems.
       '';
     };
 

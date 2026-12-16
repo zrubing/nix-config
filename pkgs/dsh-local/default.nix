@@ -672,6 +672,44 @@ const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
     meta.description = "Publish the running Harness as an MCP endpoint for external agent harnesses";
   };
 
+  # dsh-dreaming：按 Anthropic《The components of agent memory》设计实现的记忆插件
+  # （transcripts / notes / wiki / 每会话注入块 + 离线 dreaming 整理）。会话历史只读，
+  # 记忆落在 ~/.dsh/dreaming（git 备份、版本 diff、`/dream rollback` 可回滚）。
+  #
+  # 版本跟 npm 走：peer 依赖全部由 installation 提供（mkBundle 把 node_modules 链回
+  # runtimePatched），自身只声明 @deepseek-ai/schemastery 一个依赖，installation 里已有。
+  # 上游包自带 cordis.patch.yml（插入 `dreaming` 行，默认 auto.enabled=true / intervalHours=24 /
+  # apply=true）。这里用等价的 patchText 覆盖上游文件，只额外把 `model` 钉成
+  # deepseek-relay/deepseek-flash（dream 默认跟随 DSH 默认模型 openai/gpt-6.3-astra，
+  # 不跟随聊天会话当前选中的模型）；其余字段与上游 0.8.0 逐项一致。
+  # 运行时仍可在 Settings → Memory 里改，写 profile 层，以 profile 为准。
+  dshDreamingVersion = "0.8.0";
+  dshDreamingSrc = npmSrc {
+    name = "@natgurlain/dsh-dreaming";
+    version = dshDreamingVersion;
+    hash = "sha256-pZYGsNGG8XC0vGbI1uw/BgA8y6HxUFfZtld+KBT2ywA=";
+  };
+  dshDreaming = mkBundle {
+    name = "@natgurlain/dsh-dreaming";
+    version = dshDreamingVersion;
+    src = dshDreamingSrc;
+    patch = patchText "dsh-dreaming" ''
+      - insert:
+          - id: dreaming
+            name: '@natgurlain/dsh-dreaming'
+            config:
+              model: deepseek-relay/deepseek-flash
+              maxSessionsPerDream: 20
+              injectedMaxBytes: 2048
+              taintPolicy: user-only
+              auto:
+                enabled: true
+                intervalHours: 24
+                apply: true
+    '';
+    meta.description = "Memory notes, wiki and offline Dream consolidation for DeepSeek Harness";
+  };
+
   shellEnv = mkDeclBundle {
     name = "dsh-shell-env";
     description = "Credential injection through the trusted DSH_* shell-env registry (OpenBao / Woodpecker / HuggingFace).";
@@ -1449,6 +1487,8 @@ in
     mkDsh
     mkDshHostPackage
     acpBundles
+    # web profile 的可选插件，由 modules/home/dsh 的 plugins.dreaming.enable 决定挂载。
+    dshDreaming
     # web / superagent profile 的免凭证准入行（见 fenceOnlyAuth 上方）。
     fenceOnlyAuth
     # CLI 消费者要拿它的 lib/cli.js：这条依赖不走 hostBundles 的装配，直接引用包路径。

@@ -270,6 +270,9 @@ in
         # （“intentionally not supported yet for safety”，会暴露 RCE），必须保持回环绑定。
         modules.dsh.web.trustedHosts = [ "dsh.local" ];
         modules.dsh.web.host = lib.mkForce "127.0.0.1";
+        # nova13 的 Hermes 已启用 hsyvy/dreaming-memory（internal.modules.hermes.dreaming.enable），
+        # DSH 不再挂第二个跨会话记忆插件，避免两套 transcripts/notes/wiki 重叠。
+        modules.dsh.plugins.dreaming.enable = false;
 
         # 这台机器只有 tty：提示符与 tmux 状态栏各刷一行电量/负载/内存
         # （modules/home/sys-status，默认关闭）。zen14 有桌面，不启用以免重复。
