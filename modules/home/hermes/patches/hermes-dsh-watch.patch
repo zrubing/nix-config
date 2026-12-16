@@ -593,9 +593,9 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +
 +    def _poll_once(self, timeout_ms: Optional[int] = None):
 +        """One blocking ``dsh_wait_session`` on the shared MCP session. Returns ``(text, error)``."""
-+        from tools import mcp_tool_discovery as discovery
-+        from tools.mcp_tool_handlers import _render_call_tool_result
-+        from tools.mcp_tool_loop import _running_loop
++        from tools.mcp import manager as discovery
++        from tools.mcp.handlers import _render_call_tool_result
++        from tools.mcp.runtime import _running_loop
 +
 +        server = discovery._get_connected_server_for_call("dsh")
 +        session = getattr(server, "session", None) if server is not None else None
