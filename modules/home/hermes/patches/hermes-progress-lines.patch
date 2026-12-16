@@ -1,8 +1,8 @@
 diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
---- a/gateway/run_turn_progress.py	2026-12-08 14:34:34.875820897 +0800
-+++ b/gateway/run_turn_progress.py	2026-12-08 14:36:24.574374254 +0800
-@@ -42,6 +42,17 @@
-     return f"{message} {suffix}"
+--- a/gateway/run_turn_progress.py	2026-12-16 14:39:42.839116566 +0800
++++ b/gateway/run_turn_progress.py	2026-12-16 14:39:42.840910156 +0800
+@@ -94,6 +94,17 @@
+         st.flood_pending = False
  
  
 +def _progress_line_text(line) -> str:
@@ -19,7 +19,7 @@ diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
  def _tool_lifecycle_payload(call_id, tool_name, args) -> dict:
      """The ``ToolStartPayload`` contract every client reads (``tool_id``/``name``/``context``),
      plus the ``tool_call_id``/``tool_name`` the gateway's own consumers were built on."""
-@@ -172,6 +183,12 @@
+@@ -234,6 +245,12 @@
          if event_type == "tool.completed" and not ctx.long_tool_hint_fired[0]:
              self._progress_onboarding_hint(kwargs)
              return
@@ -32,7 +32,7 @@ diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
          # "_thinking" is assistant scratch text between tool calls, never ordinary tool progress:
          # only relayed when the platform explicitly opted into thinking_progress.
          if event_type == "_thinking" or tool_name == "_thinking":
-@@ -205,7 +222,7 @@
+@@ -267,7 +284,7 @@
          ctx.last_tool[0] = tool_name
          msg = self._progress_build_message(tool_name, preview, args)
          if msg is not None:
@@ -41,7 +41,7 @@ diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
  
      def _progress_subagent_notice(self, preview, kwargs: dict) -> None:
          """Only terminal failure statuses render (same notice rail as credit warnings)."""
-@@ -329,24 +346,61 @@
+@@ -391,24 +408,61 @@
              return t("gateway.progress.tool_preview", emoji=emoji, tool=tool_name, preview=preview)
          return f"{emoji} {verb}" if verb_drops_preview(tool_name) else f"{emoji} {verb}{tool_verb_connector(tool_name)}{preview}"
  
@@ -107,16 +107,16 @@ diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
  
      # ── Slack-native task cards (progress-queue drain) ──────────────────────────────────────
  
-@@ -608,7 +662,7 @@
+@@ -686,7 +740,7 @@
  
      @staticmethod
      def _progress_text(lines: list) -> str:
 -        return "\n".join(str(line) for line in lines)
 +        return "\n".join(_progress_line_text(line) for line in lines)
  
-     def _split_progress_groups(self, st, lines: list) -> list[list]:
-         """Partition progress lines into platform-sized editable bubbles."""
-@@ -672,10 +726,27 @@
+     @staticmethod
+     def _cap_sized_pieces(st, line) -> list:
+@@ -835,10 +889,27 @@
  
      def _progress_absorb(self, st, raw) -> Any:
          """Fold a queue item into the bubble buffer; returns the line to render this tick."""
@@ -144,25 +144,25 @@ diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
              st.progress_lines[-1] = _append_progress_repeat_count(base_msg, count + 1)
              return st.progress_lines[-1]
          st.progress_lines.append(raw)
-@@ -720,7 +791,7 @@
-         failures (not found, permissions) set can_edit=False. Flood control backs off but keeps editing.
-         """
+@@ -889,7 +960,7 @@
+             st.flood_pending = True  # this tick's lines follow the owed tail of an earlier split
+             return False
          if st.can_edit and st.progress_msg_id is not None:
 -            result = await self._edit_progress_message(st, st.progress_msg_id, "\n".join(st.progress_lines))
 +            result = await self._edit_progress_message(st, st.progress_msg_id, self._progress_text(st.progress_lines))
              if result.success:
+                 st.flood_pending = False
                  return True
-             if getattr(result, "retryable", False):
-@@ -733,7 +804,7 @@
-             await self._send_progress_text(st, msg)
+@@ -910,7 +981,7 @@
+                 _settle_progress_send(st, result)
              return True
          # First tool: send all accumulated text as a new message; editing unsupported: just this line.
 -        result = await self._send_progress_text(st, "\n".join(st.progress_lines) if st.can_edit else msg)
 +        result = await self._send_progress_text(st, self._progress_text(st.progress_lines) if st.can_edit else msg)
-         if result.success and result.message_id:
-             st.progress_msg_id = result.message_id
-         return True
-@@ -771,6 +842,8 @@
+         if self._settle_partial_progress(st, result, []):
+             return True
+         if st.owed_fresh and not result.success and not _note_flood(st, result) and _owed_send_failed(st):
+@@ -981,6 +1052,8 @@
                      self._reset_progress_bubble(st)
                      continue
                  msg = self._progress_absorb(st, raw)

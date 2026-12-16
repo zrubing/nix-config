@@ -68,6 +68,18 @@ let
     });
   };
 
+  # hsyvy/dreaming-memory 的 Hermes memory provider：把每次会话写成 transcript，agent
+  # 用 mem_write 记 notes，离线 dream pass 按 transcript 校验 notes 并维护 wiki + 短
+  # index。插件目录只读放 store，通过 ~/.hermes/plugins/dreaming 软链加载；它自己的
+  # 数据全部写 ~/.hermes/dreaming/，不会碰内置 MEMORY.md/USER.md。
+  # 固定用 marketplace 审核过的 commit（v0.2.0）；它要求 Hermes >= 0.23.1。
+  dreamingSource = pkgs.fetchFromGitHub {
+    owner = "hsyvy";
+    repo = "dreaming-memory";
+    rev = "72387f60c47ea741e32cae265aa1d24c02bd1c48";
+    hash = "sha256-zhtAl/RIaJ4GXYoQJth9vWxixOq8kDkrV+EMMYGrSN0=";
+  };
+
   # 模型清单的单一事实源：与 dsh 的 llm-pi-ai、pi 的 models.json 同一个
   # modules/home/llm-routes/routes.nix（同一个 relay 端点、同一把 RELAY_API_KEY）。
   # 这里只取共用端点/key 的两条路由；要加别的路由（opencode-free 等）就加进这个
@@ -225,6 +237,17 @@ let
         # 压缩阈值：比率口径（trigger = ratio × 模型窗口）。`*` 是 yq 的 map 深合并，
         # 保留用户/上游已写在 config.yaml 里的其它 model_thresholds。
         .compression.model_thresholds = ((.compression.model_thresholds // {}) * (load("${compactionThresholdsFile}"))) |
+        ${lib.optionalString cfg.dreaming.enable ''
+        # 外部 memory provider；默认独占（关闭内置 MEMORY.md/USER.md 注入，文件保留）。
+        .memory.provider = "dreaming" |
+        .memory.memory_enabled = ${lib.boolToString cfg.dreaming.keepBuiltin} |
+        .memory.user_profile_enabled = ${lib.boolToString cfg.dreaming.keepBuiltin} |
+        ''}${lib.optionalString (!cfg.dreaming.enable) ''
+        # dreaming 关闭时切回内置记忆；插件数据留在 ~/.hermes/dreaming/。
+        .memory.provider = "" |
+        .memory.memory_enabled = true |
+        .memory.user_profile_enabled = true |
+        ''}
         .mcp_servers.dsh.url = "http://127.0.0.1:3080/mcp" |
         .mcp_servers.dsh.headers.Authorization = ("Bearer " + strenv(DSH_MCP_TOKEN)) |
         # DSH 端点本身愿意等 1800s（dsh_run_prompt 的默认 timeoutMs）；hermes 的
@@ -307,6 +330,28 @@ in
         声明的路由/模型（gateway 只在启动时读该文件，所以不会打断进行中的对话）。
       '';
     };
+
+    dreaming.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        安装并启用 hsyvy/dreaming-memory 作为外部 memory provider
+        （`memory.provider: dreaming`）。默认同时关闭内置 MEMORY.md/USER.md
+        注入（见 `keepBuiltin`），插件数据在 `~/.hermes/dreaming/`。
+        需要 Hermes >= 0.23.1。
+      '';
+    };
+
+    dreaming.keepBuiltin = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        启用 dreaming 时是否保留内置 MEMORY.md/USER.md 注入。默认 false：
+        关闭内置记忆，避免两套记忆同时进入 system prompt（官方推荐的
+        “用外部 provider 替代内置文件”配置）；内置文件与插件数据都保留在磁盘，
+        关闭 dreaming.enable 会恢复内置 MEMORY.md/USER.md。
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -323,6 +368,10 @@ in
     # 由 .bashrc 前置、multica 的 PATH 也包含它，所以这里放一个指向新 wrapper 的
     # 软链，先遮住旧的；系统 switch 后两份指向同一个 wrapper，无副作用。
     home.file.".local/bin/hermes".source = "${hermesWrapped}/bin/hermes";
+
+    home.file.".hermes/plugins/dreaming" = lib.mkIf cfg.dreaming.enable {
+      source = "${dreamingSource}/dreaming";
+    };
 
     # 这些变量同源：base_url/api_key 与 dsh 的 relay 路由共用 clan vars；
     # token 与 dsh-mcp-btwy 的端点行共用 clan var。文件 0400，只有 jojo 可读。

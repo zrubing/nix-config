@@ -46,6 +46,9 @@ in
         # 靠幂等 merge 维持。enforce：15 分钟一次的 timer 把声明键写回，运行期
         # `/model` 切换最多存活一个周期。想先只看不改就改成 "report"。
         internal.modules.hermes.manageConfig = "enforce";
+        # hsyvy/dreaming-memory：外部 memory provider，内置 MEMORY.md/USER.md 保留。
+        # llm-agents 当前 Hermes 1.0.3 满足插件 >= 0.23.1 的版本要求。
+        internal.modules.hermes.dreaming.enable = true;
         # BrowserOS Neo 的 help 事件 → Telegram；走 ali ET 到本机的
         # neo-preview 代理（10.144.200.3:9212），只在确实有待接管请求时发。
         internal.modules.neo-help-notify.enable = true;

@@ -1,6 +1,6 @@
 diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 --- a/gateway/dsh_watch.py	1970-01-01 08:00:00.000000000 +0800
-+++ b/gateway/dsh_watch.py	2026-12-14 14:15:22.379654380 +0800
++++ b/gateway/dsh_watch.py	2026-12-16 14:39:42.851417319 +0800
 @@ -0,0 +1,691 @@
 +"""Keep one live status bubble per DSH session, and deliver detached runs back to the chat.
 +
@@ -694,9 +694,9 @@ diff -ruN a/gateway/dsh_watch.py b/gateway/dsh_watch.py
 +        seconds = int(max(0.0, time.monotonic() - self.started))
 +        return f"{seconds // 60}:{seconds % 60:02d}"
 diff -ruN a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
---- a/gateway/run_turn_progress.py	2026-12-14 14:15:22.284670048 +0800
-+++ b/gateway/run_turn_progress.py	2026-12-14 14:15:22.391834671 +0800
-@@ -171,6 +171,13 @@
+--- a/gateway/run_turn_progress.py	2026-12-16 14:39:42.848174652 +0800
++++ b/gateway/run_turn_progress.py	2026-12-16 14:39:42.849689583 +0800
+@@ -229,6 +229,13 @@
          if event_type == "subagent.complete":
              self._progress_subagent_notice(preview, kwargs)
              return
