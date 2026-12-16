@@ -501,7 +501,11 @@ in
     ollama.enable = false;
     desktop-programs.enable = false;
 
-    restic.enable = true;
+    restic = {
+      enable = true;
+      passwordStore.enable = true;
+      orgRoam.enable = true;
+    };
     askpass.enable = true; # sudo 时弹出 GUI 密码输入
 
     home.extraOptions = {

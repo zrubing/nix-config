@@ -378,7 +378,12 @@ in
     # virt 模块默认启用，这里显式关闭。
     virt.enable = false;
 
-    restic.enable = true;
+    restic = {
+      enable = true;
+      # 记忆备份只在 nova13 跑；roam/password-store 的 restic job 只在 zen14 跑，
+      # 避免两台机器向同一仓库写快照。
+      hermesMemory.enable = true;
+    };
   };
 
   # home = {
