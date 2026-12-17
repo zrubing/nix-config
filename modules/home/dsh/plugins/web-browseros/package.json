@@ -1,0 +1,27 @@
+{
+  "name": "@local/dsh-web-browseros",
+  "version": "0.1.0",
+  "description": "DSH web providers backed by BrowserOS neo: site search and JavaScript-capable page reading over its MCP endpoint, with a Web UI switch between BrowserOS neo and the default providers.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/client.js"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
+    }
+  }
+}
