@@ -3,6 +3,24 @@
 let
   cfg = config.${namespace}.android-dev;
 
+  # nixpkgs androidenv 的包清单。composeAndroidPackages 的 system-images 会按
+  # platformVersions 全量展开（默认 35/36/37 × 类型 × ABI），而模拟器只需要
+  # 指定 API 的一个 x86_64 镜像；把 images 裁到只保留模拟器 API，避免为了跑
+  # android-36 把 35/37 的 1.7-2.2GB 镜像也拉进来，而且 arm64 镜像在 x86_64
+  # 主机上没有 KVM 加速、只能走 TCG。
+  repoAll = lib.importJSON "${pkgs.path}/pkgs/development/mobile/androidenv/repo.json";
+  repo =
+    if cfg.emulator.enable then
+      repoAll
+      // {
+        images = {
+          ${cfg.emulator.apiLevel} =
+            repoAll.images.${cfg.emulator.apiLevel} or { };
+        };
+      }
+    else
+      repoAll;
+
   # Android SDK 由 androidenv 组合。accept_license 必须在 nixpkgs 实例上打开，
   # 否则 composeAndroidPackages 求值阶段就报 license 未接受。
   android = pkgs.androidenv.composeAndroidPackages {
@@ -10,15 +28,18 @@ let
     # 3.4x 默认 NDK 27）。
     buildToolsVersions = cfg.buildToolsVersions;
     platformVersions = cfg.platformVersions;
-    abiVersions = [ "arm64-v8a" "x86_64" ];
     includeNDK = true;
     # Gradle 插件（sqlite3 等）会按需装 cmake；SDK 只读，必须预先由 nix 提供。
     includeCmake = true;
     cmakeVersions = [ "3.22.1" ];
     ndkVersions = cfg.ndkVersions;
-    includeEmulator = false;
-    includeSystemImages = false;
+    includeEmulator = cfg.emulator.enable;
+    emulatorVersion = cfg.emulator.version;
+    includeSystemImages = cfg.emulator.enable;
+    systemImageTypes = [ cfg.emulator.systemImageType ];
+    abiVersions = [ "x86_64" ];
     includeSources = false;
+    inherit repo;
   };
 
   sdkRoot = "${android.androidsdk}/libexec/android-sdk";
@@ -41,6 +62,34 @@ in
       type = types.listOf types.str;
       default = [ "27.0.12077973" "28.2.13676358" ];
       description = "NDK 版本列表";
+    };
+
+    emulator = {
+      enable = mkEnableOption "Android Emulator（KVM 加速，需要 /dev/kvm 与 x86_64 系统镜像）";
+
+      apiLevel = mkOption {
+        type = types.str;
+        default = "36";
+        description = "模拟器 system image 的 API level（android-36 = Android 16）";
+      };
+
+      systemImageType = mkOption {
+        type = types.enum [
+          "google_apis"
+          "google_apis_playstore"
+          "default"
+          "page_size_16kb"
+          "android-wear"
+        ];
+        default = "google_apis";
+        description = "模拟器 system image 类型；google_apis 可 root/调试，playstore 带 Play 商店但不可 root";
+      };
+
+      version = mkOption {
+        type = types.str;
+        default = "36.5.11";
+        description = "Android Emulator 版本（36.5.11 是 android-sdk-license，更新的 36.6.x 要求额外接受 preview license）";
+      };
     };
   };
 
@@ -71,12 +120,28 @@ in
       which
     ];
 
+    assertions = [
+      {
+        assertion = !cfg.emulator.enable || pkgs.stdenv.hostPlatform.isx86_64;
+        message = "android-dev.emulator 只用 x86_64 系统镜像，需要 x86_64 主机";
+      }
+      {
+        assertion = !cfg.emulator.enable || android.system-images != [ ];
+        message = "android-dev.emulator：API ${cfg.emulator.apiLevel} 没有 ${cfg.emulator.systemImageType} x86_64 系统镜像";
+      }
+    ];
+
     # 只在 session 里给变量，不写死进 /etc/environment：
     # gradle 会读 ANDROID_HOME，Flutter 会读 ANDROID_SDK_ROOT，缺一个就报
     # "No Android SDK found"。
     environment.sessionVariables = {
       ANDROID_HOME = sdkRoot;
       ANDROID_SDK_ROOT = sdkRoot;
+      # cmdline-tools 20 的 avdmanager 按 XDG 把 AVD 写到 ~/.config/.android/avd，
+      # 而 emulator 36.5.11 只找 $ANDROID_AVD_HOME / $ANDROID_SDK_HOME/avd /
+      # ~/.android/avd，不统一就会建出 AVD 但 emulator 报 Unknown AVD name。
+      # 固定在 ~/.android/avd，同时也是 emulator 的默认回退目录。
+      ANDROID_AVD_HOME = "\${HOME}/.android/avd";
       JAVA_HOME = "${pkgs.jdk17}";
       GRADLE_USER_HOME = "\${HOME}/.gradle";
       GOBIN = "\${HOME}/go/bin";
@@ -106,5 +171,12 @@ in
     # 3. bindgen 默认走宿主 clang（glibc 头），交叉编译 Android 时会报
     #    gnu/stubs-32.h 缺失。需要设 LIBCLANG_PATH、BINDGEN_EXTRA_CLANG_ARGS、
     #    CC_<triple>、CARGO_TARGET_<TRIPLE>_LINKER 指向 NDK。
+    #
+    # 模拟器用法（emulator.enable 打开后）：
+    #   avdmanager create avd -n pixel36 \
+    #     -k 'system-images;android-36;google_apis;x86_64' -d pixel_6
+    #   emulator -avd pixel36
+    # AVD 落在 ~/.android/avd（用户态）；主机 GPU 渲染异常时可加
+    # -gpu swiftshader_indirect。
   };
 }

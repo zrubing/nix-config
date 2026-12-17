@@ -329,7 +329,12 @@ in
 
     # Android/Flutter 构建链：SDK + NDK + JDK17 + Gradle + gomobile + apktool。
     # 用途见 modules/nixos/android-dev：从源码重编手机端客户端（改包名）。
-    android-dev.enable = true;
+    android-dev = {
+      enable = true;
+      # 官方 Android Emulator（KVM，AMD-V 已开）+ android-36 google_apis x86_64
+      # 系统镜像。只装模拟器与 AVD 命令行工具，不装 Android Studio。
+      emulator.enable = true;
+    };
 
     # BrowserOS Neo 在两台机器上都是 headless：zen14 跑 nix-snapshotter 容器
     # （modules/nixos/browseros-neo-container），nova13 跑 podman 容器
