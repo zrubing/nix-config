@@ -110,6 +110,17 @@ in
 
   options.${namespace}.miho = with lib; {
     enable = mkEnableOption "Enable mihomo";
+    core = mkOption {
+      type = types.enum [ "mihomo" "concord" ];
+      default = "mihomo";
+      description = ''
+        实际运行的代理内核。两者都读同一份渲染后的 Clash 配置：
+        · mihomo  —— 原实现，NixOS services.mihomo 提供 systemd 单元；
+        · concord —— Rust 实现，仍复用 mihomo.service 这个单元名与
+          /run/mihomo/config-with-secret.yaml 配置路径，net-policy /
+          proxy-quality / proxy-v6 / dae 的单元引用无需改动。
+      '';
+    };
     extraConfig = mkOption {
       type = types.attrs;
       default = { };
@@ -148,7 +159,9 @@ in
     # 也读同一个值。
     ${namespace}.podEgress.capture.tcpRedirectPort = lib.mkIf podEgress.enable podEgress.listenPort;
 
-    environment.systemPackages = [ pkgs.${namespace}.mihomo ];
+    environment.systemPackages =
+      [ pkgs.${namespace}.mihomo ]
+      ++ lib.optional (cfg.core == "concord") pkgs.${namespace}.concord;
 
     age.secrets.miho-conf.file = "${mysecrets}/miho-conf/zen14-test.age";
 
@@ -162,7 +175,7 @@ in
     age.secrets."relay/hysteria-password".file = "${mysecrets}/relay/hysteria-password.age";
 
     services.mihomo = {
-      enable = true;
+      enable = cfg.core == "mihomo";
       package = pkgs.${namespace}.mihomo;
       configFile = "/run/mihomo/config-with-secret.yaml";
       tunMode = true;
@@ -397,6 +410,59 @@ in
         fi
       '';
     };
+    })
+
+    # concord 跑在同一份渲染配置上。v0.1.0+3 不识别 tun.auto-redirect 及其
+    # mark（main 分支 2026-12-16 才加入，未发行），会降级为普通 TUN
+    # auto-route（带用户态 TCP 栈）；实测转发、fake-ip、redir 监听均正常，
+    # 只在日志里留 info/warning 级提示。
+    (lib.mkIf (cfg.enable && cfg.core == "concord") {
+      systemd.services.mihomo = {
+        description = "Concord daemon, a Clash-profile-compatible proxy core in Rust";
+        documentation = [ "https://github.com/concord-net/concord" ];
+        requires = [ "network-online.target" ];
+        after = [ "network-online.target" ];
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          # 复用原 mihomo 的 StateDirectory：provider 规则缓存与 geodata 已在里面，
+          # 首次启动不必重新从外网拉取，回切 mihomo 也不丢状态。
+          ExecStart = "${pkgs.${namespace}.concord}/bin/concord run -c \${CREDENTIALS_DIRECTORY}/config.yaml -d /var/lib/private/mihomo";
+          DynamicUser = true;
+          StateDirectory = "mihomo";
+          LoadCredential = "config.yaml:/run/mihomo/config-with-secret.yaml";
+
+          ### Hardening（与 nixpkgs services.mihomo 的 tunMode 变体一致，例外见 ProcSubset）
+          DeviceAllow = "";
+          LockPersonality = true;
+          MemoryDenyWriteExecute = true;
+          NoNewPrivileges = true;
+          PrivateDevices = false;
+          PrivateMounts = true;
+          PrivateTmp = true;
+          PrivateUsers = false;
+          # 不能用 nixpkgs mihomo 单元的 ProcSubset=pid：concord 的
+          # auto-detect-interface 读 /proc/net/route 找默认出口网卡，
+          # subset=pid 会把 /proc/net 整个藏掉，所有直连报
+          # "no interface outside TUN reaches ..."。
+          ProcSubset = "all";
+          ProtectClock = true;
+          ProtectControlGroups = true;
+          ProtectHome = true;
+          ProtectHostname = true;
+          ProtectKernelLogs = true;
+          ProtectKernelModules = true;
+          ProtectKernelTunables = true;
+          ProtectProc = "invisible";
+          ProtectSystem = "strict";
+          RestrictAddressFamilies = "AF_INET AF_INET6 AF_NETLINK";
+          RestrictNamespaces = true;
+          RestrictRealtime = true;
+          RestrictSUIDSGID = true;
+          SystemCallArchitectures = "native";
+          SystemCallFilter = "@system-service bpf";
+          UMask = "0077";
+        };
+      };
     })
   ];
 
