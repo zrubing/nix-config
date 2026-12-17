@@ -12,29 +12,12 @@ let
 
   neomacs = inputs.neomacs.packages.${system}.default;
 
-  # Doom 的安装目录与用户目录。Neomacs 用 --init-directory 指向 Doom 目录，
-  # 让 Doom 的 early-init 先跑起来，再由 shim 补上 GNU 专有的启动步骤
-  # （见 init.el 顶部注释）。
+  # Doom 自行选择与当前 Emacs 版本匹配的 profile 和 straight 构建目录。
+  # 缺少 profile 时用 EMACS=$HOME/.nix-profile/bin/neomacs doom sync 生成。
   doomDir = "${config.xdg.configHome}/emacs.doom";
   shimDir = "${config.xdg.configHome}/neomacs";
 
   launcher = pkgs.writeShellScriptBin "neomacs" ''
-    # Doom 的 early-init 要求存在与当前 Emacs 版本匹配的生成 init
-    # （.local/etc/@/init.<ver>.el）。正常路径是先用 Neomacs 跑一次
-    #   EMACS=$HOME/.nix-profile/bin/neomacs doom sync
-    # 生成 init.31.1.el 与独立的 straight/build-31.1；这里只是在缺失时用
-    # 已有的最新生成 init 补一个版本链接，避免
-    #   "Doom hasn't been initialized yet ... run 'doom sync'"
-    # 让 early-init 中断。
-    emacs_ver=$(${neomacs}/bin/neomacs -Q --batch --eval '(princ emacs-version)' 2>/dev/null || true)
-    init_dir="$HOME/.config/emacs.doom/.local/etc/@"
-    if [ -n "$emacs_ver" ] && [ -d "$init_dir" ] && [ ! -e "$init_dir/init.$emacs_ver.el" ]; then
-      latest=$(${pkgs.coreutils}/bin/ls -1 "$init_dir"/init.*.el 2>/dev/null | ${pkgs.coreutils}/bin/sort -V | ${pkgs.coreutils}/bin/tail -n 1 || true)
-      if [ -n "$latest" ]; then
-        ${pkgs.coreutils}/bin/ln -sfn "$(${pkgs.coreutils}/bin/basename "$latest")" "$init_dir/init.$emacs_ver.el"
-      fi
-    fi
-
     export NEOMACS_FONT_SIZE=${toString cfg.font-size}
     exec ${neomacs}/bin/neomacs --init-directory=${doomDir} -l ${shimDir}/init.el "$@"
   '';
