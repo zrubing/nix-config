@@ -20,7 +20,7 @@ import {
   estimateTokens,
 } from "./core/om-core.js";
 
-const DEFAULT_WORKER_MODEL = { provider: "runinfra", id: "deepseek-v4-flash", thinking: "low" };
+const DEFAULT_WORKER_MODEL = { provider: "deepseek-relay", id: "deepseek-flash", thinking: "low" };
 
 // Full pi-blackhole-style config surface, with dsh-friendly defaults. Legacy
 // keys (`memoryEnabled`, `observerWorkerModel`, `observationsPoolMax`) are
