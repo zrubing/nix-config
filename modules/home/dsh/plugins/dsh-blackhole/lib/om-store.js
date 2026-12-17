@@ -7,16 +7,15 @@
 // (session id, config path) and resolves the worker model with the
 // fallback-chain + cooldown policy from the config.
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, readdirSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { homedir } from "node:os";
 import {
   normalizeLedger,
-  renderSummary,
-  candidateModels,
-  modelKey,
+  renderMemory,
+  persistedLedger,
   isCooledDown,
-  recordCooldownInto,
   poolTokens,
   estimateTokens,
 } from "./core/om-core.js";
@@ -41,9 +40,9 @@ const DEFAULT_CONFIG = {
 
   // ── observation pool ──
   observationsPoolMaxTokens: 20000,
-  observationsPoolMax: 40,       // legacy count cap (safety net)
+  reflectionsPoolMaxTokens: 10000,
   observationsPoolTargetTokens: 10000,
-  dropperPressureThreshold: 0.7,   // fraction of reflectorInputMaxTokens
+  dropperPressureThreshold: 0.7,   // fraction of observationsPoolMaxTokens
   dropperPoolFullnessThreshold: 0.1,
 
   // ── input budgets ──
@@ -113,6 +112,7 @@ function normalizeModel(v, fallback) {
     id,
     thinking: v.thinking,
     cooldownHours: Number.isFinite(v.cooldownHours) ? v.cooldownHours : undefined,
+    cooldownMinutesTransient: Number.isFinite(v.cooldownMinutesTransient) ? v.cooldownMinutesTransient : undefined,
     contextWindow: Number.isFinite(v.contextWindow) ? v.contextWindow : undefined,
   };
 }
@@ -131,7 +131,8 @@ export function loadConfig() {
       for (const key of [
         "memory", "compaction", "compactionEngine", "tailBehavior", "midRunCompaction",
         "observeAfterTokens", "reflectAfterTokens", "compactAfterTokens",
-        "observationsPoolMaxTokens", "observationsPoolMax", "observationsPoolTargetTokens",
+        "observationsPoolMaxTokens", "reflectionsPoolMaxTokens", "observationsPoolTargetTokens",
+        "reflectionSupersedes", "reflectionTimestamps", "workerAttemptTimeoutMs",
         "dropperPressureThreshold", "dropperPoolFullnessThreshold",
         "observerChunkMaxTokens", "observerPreambleMaxTokens",
         "reflectorInputMaxTokens", "dropperInputMaxTokens", "agentMaxTurns",
@@ -177,92 +178,71 @@ export function saveConfig(next) {
   }
 }
 
-/** Primary worker model (legacy helper) — first candidate for a stage. */
-export function workerModelFor(worker, cfg) {
-  const list = candidateModels(cfg, worker);
-  return list[0] ?? DEFAULT_WORKER_MODEL;
-}
-
-/** Ordered model candidates for a stage, excluding cooled-down models. */
-export function activeCandidateModels(worker, cfg, cooldowns) {
-  return candidateModels(cfg, worker).filter((m) => !isCooledDown(cooldowns, modelKey(m)));
-}
-
-/** Record a cooldown for a model config into a cooldowns map. */
-export function cooldownModel(cooldowns, model, reason) {
-  recordCooldownInto(cooldowns, modelKey(model), reason, model.cooldownHours ?? 1);
-}
-
-// ── ledger ─────────────────────────────────────────────────────────────────
-
-export function loadLedger(sessionId) {
-  try {
-    const raw = JSON.parse(readFileSync(ledgerPath(sessionId), "utf8"));
-    return normalizeLedger(raw);
-  } catch {
-    return normalizeLedger(null);
+// The journal and its cursors share one atomic replacement. Never treat a
+// damaged file as an empty ledger during a read-modify-write cycle.
+const revisions = new WeakMap();
+function readRevision(path) {
+  try { return readFileSync(path, "utf8"); }
+  catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return null;
   }
 }
-
-export function saveLedger(sessionId, ledger) {
-  try {
-    mkdirSync(blackholeDir(), { recursive: true });
-    writeFileSync(ledgerPath(sessionId), JSON.stringify(normalizeLedger(ledger), null, 2));
-  } catch { /* best-effort persistence; never break a compaction */ }
+function readLedger(path) {
+  const revision = readRevision(path);
+  const ledger = normalizeLedger(JSON.parse(revision));
+  revisions.set(ledger, revision);
+  return ledger;
 }
-
-// ── pending (manual mode) ───────────────────────────────────────────────────
-
-export function loadPending(sessionId) {
-  try {
-    const raw = JSON.parse(readFileSync(pendingPath(sessionId), "utf8"));
-    return normalizeLedger(raw);
-  } catch {
-    return normalizeLedger(null);
+function writeLedger(path, ledger) {
+  mkdirSync(blackholeDir(), { recursive: true });
+  const file = `${path}.${randomUUID()}.tmp`;
+  const data = persistedLedger(normalizeLedger(ledger));
+  const json = JSON.stringify(data);
+  if (revisions.has(ledger) && readRevision(path) !== revisions.get(ledger)) {
+    throw new Error("Memory ledger changed while a worker was running");
   }
+  writeFileSync(file, json, { mode: 0o600, flag: "wx" });
+  renameSync(file, path);
+  revisions.set(ledger, json);
 }
+export const loadLedger = id => readLedger(ledgerPath(id));
+export const saveLedger = (id, ledger) => writeLedger(ledgerPath(id), ledger);
+export const loadPending = id => readLedger(pendingPath(id));
+export const savePending = (id, ledger) => writeLedger(pendingPath(id), ledger);
 
-export function savePending(sessionId, pending) {
-  try {
-    mkdirSync(blackholeDir(), { recursive: true });
-    writeFileSync(pendingPath(sessionId), JSON.stringify(normalizeLedger(pending), null, 2));
-  } catch { /* best-effort */ }
+export function mergePending(main, pending) {
+  const journal = new Map(main.journal.map(e => [e.id, e]));
+  for (const entry of pending.journal) journal.set(entry.id, entry);
+  const merge = (a, b) => [...new Map([...a, ...b].map(item => [item.id, item])).values()];
+  const progress = { ...main.progress };
+  for (const [stage, cursor] of Object.entries(pending.progress)) {
+    const old = progress[stage];
+    if (!old || Number(cursor.entryId) >= Number(old.entryId)) progress[stage] = cursor;
+  }
+  const merged = normalizeLedger({ ...main,
+    observations: merge(main.observations, pending.observations),
+    reflections: merge(main.reflections, pending.reflections),
+    journal: [...journal.values()].sort((a, b) => a.seq - b.seq), progress,
+    workers: { ...main.workers, ...pending.workers }, cooldowns: { ...main.cooldowns, ...pending.cooldowns },
+    lastErrorAt: pending.lastErrorAt ?? main.lastErrorAt, lastError: pending.lastError ?? main.lastError,
+  });
+  revisions.set(merged, revisions.get(main));
+  return merged;
 }
-
-export function clearPending(sessionId) {
-  try {
-    if (existsSync(pendingPath(sessionId))) writeFileSync(pendingPath(sessionId), "{}");
-  } catch { /* best-effort */ }
-}
-
-/** Merge pending into the ledger (manual-mode flush) and clear pending. */
-export function flushPending(sessionId) {
-  // 只有真的写过 pending 文件（manual 模式）才谈得上"把 pending 的游标合并进
-  // ledger"；文件不存在时 loadPending 返回的是一份 normalize 过的空 ledger，
-  // 它的 cursors 全是 -1，无条件合并会把 ledger 里已经推进的游标清回 -1。
-  const hasPending = existsSync(pendingPath(sessionId));
-  const pending = loadPending(sessionId);
-  const ledger = loadLedger(sessionId);
-  let added = 0;
-  for (const o of pending.observations) {
-    if (ledger.observations.some((x) => x.id === o.id)) continue;
-    ledger.observations.push(o);
-    added += 1;
+export function flushPending(id) {
+  const main = loadLedger(id);
+  const pending = existsSync(pendingPath(id)) ? loadPending(id) : null;
+  const merged = pending && (pending.journal.length || pending.observations.length || pending.reflections.length || Object.keys(pending.progress).length)
+    ? mergePending(main, pending) : main;
+  if (merged !== main) {
+    saveLedger(id, merged);
+    const cleared = normalizeLedger(null);
+    revisions.set(cleared, revisions.get(pending));
+    savePending(id, cleared);
   }
-  for (const r of pending.reflections) {
-    if (ledger.reflections.some((x) => x.id === r.id)) continue;
-    ledger.reflections.push(r);
-  }
-  if (hasPending) {
-    for (const key of ["observer", "reflector", "dropper"]) {
-      if (pending.cursors?.[key] !== undefined) ledger.cursors[key] = pending.cursors[key];
-    }
-  }
-  if (pending.lastErrorAt) ledger.lastErrorAt = pending.lastErrorAt;
-  if (pending.lastError) ledger.lastError = pending.lastError;
-  saveLedger(sessionId, ledger);
-  clearPending(sessionId);
-  return { observationsAdded: added, observations: ledger.observations.length, reflections: ledger.reflections.length };
+  return { observationsAdded: merged.observations.length - main.observations.length,
+    observations: merged.observations.length, reflections: merged.reflections.length };
 }
 
 // ── injection (called by the compaction engine after compile()) ────────────
@@ -278,7 +258,9 @@ export function renderOmInjection(agent, _signal) {
   const sessionId = agent?.id;
   if (sessionId == null) return "";
   const ledger = loadLedger(sessionId);
-  return renderSummary(ledger.reflections, ledger.observations);
+  if (!ledger.observations.length && !ledger.reflections.length) return "";
+  const seqs = (agent.session?.snapshotEvents?.() ?? []).map(event => event.seq);
+  return renderMemory(ledger, cfg, seqs);
 }
 
 // ── status helpers for /blackhole-memory ───────────────────────────────────
@@ -293,12 +275,13 @@ export function ledgerStats(sessionId) {
     poolTokens: poolTokens(ledger),
     pendingObservations: pending.observations.length,
     pendingReflections: pending.reflections.length,
-    observerCursor: ledger.cursors.observerSeq,
-    reflectorCursor: ledger.cursors.reflectorId,
-    dropperCursor: ledger.cursors.dropper,
+    observerCursor: ledger.progress.observer?.entryId ?? ledger.cursors.observerSeq,
+    reflectorCursor: ledger.progress.reflector?.entryId ?? ledger.cursors.reflectorId,
+    dropperCursor: ledger.progress.dropper?.entryId,
     lastErrorAt: ledger.lastErrorAt,
     lastError: ledger.lastError,
-    cooldowns: Object.keys(ledger.cooldowns || {}),
+    workers: ledger.workers,
+    cooldowns: Object.keys(ledger.cooldowns).filter(key => isCooledDown(ledger.cooldowns, key)),
   };
 }
 
@@ -315,10 +298,10 @@ function persistedSessionIds() {
   try {
     for (const group of readdirSync(root)) {
       let entries;
-      try { entries = readdirSync(join(root, group)); } catch { continue; }
+      try { entries = readdirSync(join(root, group)); } catch { return undefined; }
       for (const entry of entries) ids.add(entry);
     }
-  } catch { /* no sessions dir yet */ }
+  } catch { return undefined; }
   return ids;
 }
 
@@ -333,6 +316,7 @@ function persistedSessionIds() {
 export function cleanupOrphans(liveSessionIds) {
   const live = new Set((liveSessionIds || []).map(String));
   const persisted = persistedSessionIds();
+  if (!persisted) return 0;
   let removed = 0;
   try {
     for (const file of readdirSync(blackholeDir())) {

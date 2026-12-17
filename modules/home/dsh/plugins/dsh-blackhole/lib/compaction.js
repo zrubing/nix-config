@@ -22,19 +22,6 @@ const name = "blackhole-compact";
 const inject = ["llm", "tokenMeter", "sessions"];
 const Config = BasicCompactionEngine.Config;
 
-/** Recover the prior <compacted-summary> checkpoint from the shadowed span. */
-function recoverPreviousSummary(messages) {
-  for (const msg of messages || []) {
-    if (msg?.role !== "user") continue;
-    for (const part of msg?.content || []) {
-      if (part?.type !== "text") continue;
-      const m = String(part.text || "").match(/<compacted-summary>([\s\S]*?)<\/compacted-summary>/);
-      if (m) return m[1];
-    }
-  }
-  return undefined;
-}
-
 // ── engine subclass: override ONLY summarize() ──────────────────────────────
 
 class BlackholeCompactionEngine extends BasicCompactionEngine {
@@ -43,14 +30,25 @@ class BlackholeCompactionEngine extends BasicCompactionEngine {
     // The summary's `(#N)` refs must be the same namespace recall resolves, so
     // compile() gets the event seq of every message instead of falling back to
     // its own array positions (pi-blackhole's global indices).
+    // DSH frames a checkpoint across multiple blocks. Only a host checkpoint
+    // can supply previousSummary, and it must not also become fresh transcript.
+    const fresh = [];
+    const previous = [];
+    for (const msg of input.messages) {
+      const frame = msg.source?.kind === "compact-checkpoint" && msg.role === "user"
+        ? msg.content.map(part => part.text ?? "").join("").match(/<compacted-summary>([\s\S]*)<\/compacted-summary>\s*$/)
+        : null;
+      if (frame) previous.push(frame[1]);
+      else fresh.push(msg);
+    }
     const { messages: piMessages, sourceIndices } = toPiMessagesWithIndices(
-      input.messages,
+      fresh,
       messageSeqIndex(agent?.session),
     );
     const summary = compile({
       messages: piMessages,
       sourceIndices,
-      previousSummary: recoverPreviousSummary(input.messages),
+      previousSummary: previous.join("\n\n"),
     });
     if (!summary || !summary.trim()) {
       throw new Error("deterministic compaction produced no summary content");

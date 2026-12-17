@@ -9,7 +9,7 @@
 import { recallExecute, createImageText } from "./recall.js";
 import { loadConfig, loadLedger, ledgerStats, saveConfig, cleanupOrphans, blackholeDir, configFile } from "./om-store.js";
 import { runPipeline, flushAndRun } from "./om.js";
-import { renderSummary } from "./core/om-core.js";
+import { renderSummary, parseRecallModifiers } from "./core/recall.js";
 
 const name = "blackhole-commands";
 const inject = ["commands", "sessions", "llm"];
@@ -30,6 +30,9 @@ function renderStats(sessionId) {
   }
   if (s.lastErrorAt) lines.push(`last error: ${new Date(s.lastErrorAt).toISOString()}${s.lastError ? ` — ${s.lastError}` : ""} (retrying after cooldown)`);
   if (s.cooldowns.length > 0) lines.push(`cooled-down models: ${s.cooldowns.join(", ")}`);
+  for (const [stage, w] of Object.entries(s.workers)) {
+    lines.push(`last ${stage}: ${w.model} · ${w.calls} calls (${w.failedCalls} failed) · ${w.durationMs}ms · input/output ${w.input}/${w.output} · cache read/write ${w.cacheRead}/${w.cacheWrite}`);
+  }
   lines.push("", "Run /compact to perform the deterministic context reduction; the observations/reflections above are injected into the next compaction.");
   return lines.join("\n");
 }
@@ -111,36 +114,15 @@ function apply(ctx, config) {
   ctx.commands.register({
     name: "blackhole-recall",
     description: "Search session history — same engine as the `recall` tool.",
-    input: { hint: "<query> [page:N] [pageSize:N] [mode:file|touched]" },
+    input: { hint: "[refs] [query] [source:all|file] [page:N]" },
     handler: async (invocation) => {
-      const args = parseRecallArgs(invocation.rawInput);
+      const { text: query, source, page, error } = parseRecallModifiers(invocation.rawInput ?? "");
+      if (error) return { kind: "success", text: error };
+      const args = { query, source, page };
       const text = await recallExecute(args, { agent: invocation.agent }, { imageText: createImageText(ctx) });
       return { kind: "success", text: typeof text === "string" ? text : JSON.stringify(text) };
     },
   });
-}
-
-/** Parse a free-form /blackhole-recall line into the recall tool's args. */
-function parseRecallArgs(raw) {
-  const s = (raw ?? "").trim();
-  const args = {};
-  let tokens = s.split(/\s+/).filter(Boolean);
-  args.page = numberArg(tokens, "page:");
-  args.pageSize = numberArg(tokens, "pageSize:");
-  const modeTok = tokens.find((t) => t.startsWith("mode:"));
-  if (modeTok) { args.mode = modeTok.split(":")[1]; }
-  tokens = tokens.filter((t) => !/^(page|pageSize|mode):/.test(t));
-  const query = tokens.join(" ");
-  if (query) args.query = query;
-  else args.query = "";
-  return args;
-}
-
-function numberArg(tokens, prefix) {
-  const t = tokens.find((x) => x.startsWith(prefix));
-  if (!t) return undefined;
-  const n = parseInt(t.slice(prefix.length), 10);
-  return Number.isFinite(n) ? n : undefined;
 }
 
 export { name, inject, apply };

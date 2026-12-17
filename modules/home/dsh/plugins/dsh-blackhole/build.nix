@@ -31,11 +31,20 @@
 let
   pibh = inputs.pi-blackhole-src;
   dshNodeModules = "${runtimePatched}/node_modules";
+  # Same tarballs and integrity as pi-blackhole's pnpm-lock.yaml.
+  agentCore = pkgs.fetchurl {
+    url = "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.9.1.tgz";
+    hash = "sha512-CYdxI3X4+q3SBQ4ry/hybpkTr/7SO+EwcWBYgd1pfxfsjazum/u580A/qVU80TC70urepi/h/BmEc0xKy8p6Bw==";
+  };
+  typebox = pkgs.fetchurl {
+    url = "https://registry.npmjs.org/typebox/-/typebox-1.4.9.tgz";
+    hash = "sha512-ZGAzjd4RT7qn4w1XmZ/J9tp8xM3rhBUcdJICsFcDhuGIaptSNJ8wbkvWDmi/1Q5Tt7ci41J2Zo4TWibq5F+tsw==";
+  };
 in
 pkgs.runCommand "dsh-blackhole" {
   pname = "dsh-blackhole";
   version = "0.1.0";
-  nativeBuildInputs = [ pkgs.esbuild ];
+  nativeBuildInputs = [ pkgs.esbuild pkgs.nodejs ];
   meta = {
     description = "pi-blackhole adapter for DeepSeek Harness (deterministic compaction, recall, observational memory)";
     license = lib.licenses.mit;
@@ -54,8 +63,19 @@ pkgs.runCommand "dsh-blackhole" {
   #    build points PI_BLACKHOLE_SRC at the flake input, a plain `pnpm build`
   #    uses node_modules/pi-blackhole. pi-blackhole is a build-time devDependency
   #    — dsh never imports the pi-extension bundle at runtime.
-  ( cd $out && PI_BLACKHOLE_SRC=${pibh} bash scripts/build.sh )
+  mkdir -p "$TMPDIR/agent" "$TMPDIR/typebox"
+  tar -xzf ${agentCore} -C "$TMPDIR/agent" --strip-components=1
+  tar -xzf ${typebox} -C "$TMPDIR/typebox" --strip-components=1
+  ( cd $out && PI_BLACKHOLE_SRC=${pibh} PI_AGENT_DIR="$TMPDIR/agent" TYPEBOX_DIR="$TMPDIR/typebox" \
+    DSH_LLM_DIR=${dshNodeModules}/@deepseek-ai/dsh-llm \
+    PI_AI_DIR=${dshNodeModules}/@earendil-works/pi-ai bash scripts/build.sh )
 
   # 3) node_modules shim: resolve @deepseek-ai/* against the dsh package tree
   ln -s ${dshNodeModules} $out/node_modules
+
+  # Exercise the packaged modules against the mounted runtime with a fresh home.
+  mkdir -p "$TMPDIR/check"
+  ln -s "$out/lib" "$TMPDIR/check/lib"
+  cp ${./test.mjs} "$TMPDIR/check/test.mjs"
+  node "$TMPDIR/check/test.mjs" --with-host
 ''

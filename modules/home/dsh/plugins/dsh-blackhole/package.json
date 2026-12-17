@@ -12,11 +12,15 @@
     "lib/"
   ],
   "scripts": {
-    "build": "bash scripts/build.sh"
+    "build": "bash scripts/build.sh",
+    "test": "node test.mjs"
   },
   "devDependencies": {
+    "@earendil-works/pi-ai": "1.9.0",
+    "@earendil-works/pi-agent-core": "1.9.1",
+    "typebox": "1.4.9",
     "esbuild": "^0.24.0",
-    "pi-blackhole": "0.5.17"
+    "pi-blackhole": "0.6.0"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-compaction-basic": "workspace:*"

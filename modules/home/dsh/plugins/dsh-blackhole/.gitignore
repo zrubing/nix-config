@@ -2,3 +2,4 @@
 # by hand and never committed (they are upstream pi-blackhole code bundled).
 lib/core/compile.js
 lib/core/recall.js
+lib/core/om-upstream.js

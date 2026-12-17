@@ -1433,17 +1433,17 @@
     "pi-blackhole-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1793731673,
-        "narHash": "sha256-6JYZh4/9k2aAs9kjTUPyQez9Y/DrZombq+V1N8GHyRk=",
+        "lastModified": 1797294858,
+        "narHash": "sha256-Cjio0cHjR0aEv3SnYBk/kXZcRotWO5v/aX2klNtqBzY=",
         "owner": "k0valik",
         "repo": "pi-blackhole",
-        "rev": "c0e282ae1938eaf8eb9faae6e473e3a1027b5c1f",
+        "rev": "daea673c8651c09e69daf7aca586401bd7378fe1",
         "type": "github"
       },
       "original": {
         "owner": "k0valik",
         "repo": "pi-blackhole",
-        "rev": "c0e282ae1938eaf8eb9faae6e473e3a1027b5c1f",
+        "rev": "daea673c8651c09e69daf7aca586401bd7378fe1",
         "type": "github"
       }
     },

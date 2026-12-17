@@ -63,7 +63,7 @@ function toPiBlocks(blocks, imageText) {
     else if (part.type === "tool-call") {
       let args = {};
       try { args = JSON.parse(part.arguments || "{}") || {}; } catch { args = {}; }
-      out.push({ type: "toolCall", name: part.name, arguments: normalizeToolArgs(args) });
+      out.push({ type: "toolCall", id: part.id, name: part.name, arguments: normalizeToolArgs(args) });
     } else if (part.type === "image") {
       const ref = part.attachment ?? {};
       out.push({ type: "image", mimeType: ref.mediaType ?? "image/png" });
@@ -101,6 +101,7 @@ function convertOne(msg, callNames, imageText) {
   if (msg.role === "tool") {
     return [{
       role: "toolResult",
+      toolCallId: msg.toolCallId,
       toolName: callNames.get(msg.toolCallId) || "tool",
       content: toPiBlocks(msg.content, imageText),
       isError: !!msg.isError,
@@ -115,6 +116,7 @@ function convertOne(msg, callNames, imageText) {
       .filter((part) => part?.type === "tool-result")
       .map((part) => ({
         role: "toolResult",
+        toolCallId: part.toolCallId,
         toolName: callNames.get(part.toolCallId) || "tool",
         content: toPiBlocks(part.content, imageText),
         isError: !!part.isError,
@@ -198,12 +200,23 @@ export function toPiMessagesFromEvents(session, imageText) {
 
   const rows = [];
   for (const event of events) {
-    const msg = session.deriveEventMessage?.(event);
-    if (msg) rows.push({ seq: event.seq, msg });
+    // deriveEventMessage applies content projections. The durable tool result
+    // can still contain the evidence elided by the live pruner.
+    const msg = event.type === "tool/result" && event.data?.message
+      ? event.data.message : session.deriveEventMessage?.(event);
+    if (msg) rows.push({ seq: event.seq, time: event.time, msg });
   }
 
   const callNames = buildCallNames(rows.map((row) => row.msg));
-  return rows.flatMap(({ seq, msg }) =>
-    convertOne(msg, callNames, imageText).map((message) => ({ seq, message })),
-  );
+  return rows.flatMap(({ seq, time, msg }) => {
+    const parts = convertOne(msg, callNames, imageText);
+    if (!parts.length) return [];
+    // Legacy embedded results share one durable address. Preserve all bodies.
+    const message = parts.length === 1 ? parts[0] : {
+      role: "toolResult", toolName: "batch",
+      content: parts.flatMap(p => [{ type: "text", text: `[${p.toolName} ${p.toolCallId}]` }, ...p.content]),
+    };
+    if (Number.isFinite(time)) message.timestamp = time;
+    return [{ seq, message, original: msg }];
+  });
 }
