@@ -5,7 +5,9 @@
 # 上游打包仓库（Moraxyc/deepseek-harness.nix）提供 installation、workspace、官方 bundle
 # 以及把插件组织成 bundle 的组合模型。本仓库在此之上还需要三样它没有的东西：
 #
-#   1. 本地补丁 —— 只剩 config-editor 的归因隔离（见 runtimePatched）；内网免 token
+#   1. 本地补丁 —— config-editor 的归因隔离、pi-ai catalog 补条、网关上游流中断
+#      归 TRANSPORT 与 session/selectModel 的 persistDefault:false（见 runtimePatched）；
+#      内网免 token
 #      已上移到插件层（modules/home/dsh/plugins/fence-only-auth）；
 #   2. 本地插件 —— modules/home/dsh/plugins 下的自研插件 + 4 个 agent preset；
 #   3. MCP 条目 —— 由 modules/home/mcp-servers 的统一源渲染，随部署变化。
@@ -138,6 +140,7 @@ let
         nativeBuildInputs = [
           upstreamPkgs.gnused
           upstreamPkgs.jq
+          upstreamPkgs.patch
         ];
         # 装配包读 runtime 的 passthru 算 PATH（package.nix 的
         # `inherit (runtime.passthru) runtimeDeps`）：缺了就是 "attribute
@@ -271,6 +274,38 @@ const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
           printf 'dsh-local: pi-ai openai-responses adapter no longer reads supportsAdditionalTools\n' >&2
           exit 1
         }
+
+        # ── 补丁：dsh-llm-pi-ai 把网关上游流中断归为 TRANSPORT ────────────────
+        #
+        # new-api 网关在 SSE 流中途下发 `Upstream HTTP/2 stream failed` 或
+        # `Upstream response stream was interrupted`；dsh-llm-pi-ai 的文本分类器
+        # 没有匹配这两句，落到兜底 PI_AI_ERROR，而默认重试集合不含 PI_AI_ERROR，
+        # 于是每次网关流中断都直接结束 turn。两句都明确是传输层中断，归到 TRANSPORT
+        # 后走 DSH normal retry（最多 5 次、有界退避）。
+        # 匹配限制在 upstream + HTTP/2/response stream + failed/error/interrupted，
+        # 不按泛化的 stream failed 放宽，避免把模型级错误误判为可重试。
+        # 上游修复后删除（截至 dsh-v0.3.0-rc.3 / master 仍缺；
+        # deepseek-harness Discussions #9564、#9508、#9694）。
+        patch -p1 -d "$out" < ${./patches/dsh-llm-pi-ai-gateway-transport.patch}
+        ${lib.getExe upstreamPkgs.nodejs-slim} --check \
+          "$out/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js"
+
+        # ── 补丁：session/selectModel 支持 persistDefault:false ──────────────
+        #
+        # 上游 selectModel 把选择同时写进 Session 和部署默认
+        # （agentDefaultModel.saveSelection → 改 profile 的 agent-default-model 行）。
+        # 远程 TUI 的 `--model <provider>/<model>[:<effort>]` 只需要给本次启动新建的
+        # Session 指定路由，不能顺带改掉网页端/其他会话的默认模型。加一个可选字段：
+        # 缺省行为不变，`false` 时只记录 Session 自己的 model/selection 事件。
+        # 宿主的 strictCodec 与客户端描述符都要认这个字段，否则请求会在任一校验层被拒。
+        patch -p1 -d "$out" < ${./patches/dsh-session-select-model-scoped.patch}
+        for f in \
+          "$out/node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js" \
+          "$out/node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/commands.js" \
+          "$out/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js" \
+          "$out/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js"; do
+          ${lib.getExe upstreamPkgs.nodejs-slim} --check "$f"
+        done
       '';
 
   # ── 官方 + 可选 bundle：直接用上游打包好的那一套 ──────────────────────────
@@ -652,6 +687,8 @@ const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
     chmod -R u+w $out
     patch -p1 -d $out < ${./patches/dsh-mcp-btwy-progress.patch}
     patch -p1 -d $out < ${./patches/dsh-mcp-btwy-interrupt.patch}
+    patch -p1 -d $out < ${./patches/dsh-mcp-btwy-handoff.patch}
+    cp ${./browser-handoff.js} $out/lib/browser-handoff.js
   '';
 
   mcpBtwy = mkBundle {
@@ -906,8 +943,10 @@ const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
 
   # 对话式咨询工具：单一 `ask` 实例走 `ctx.subagents.startActivation`
   # （`delivery: 'caller'`，同步等待首轮），后续按 thread 经 `sendMessage` +
-  # `subagent/end` 续聊同一子会话；工具 description/guidance 承载「和更强模型
-  # 同事多轮对话」的语义（顾问逐轮回应、父侧核验/质问/追问）。官方
+  # `subagent/end` 续聊同一子会话；答复按本次 messageId 从子会话 `session/event`
+  # 精确捕获（activation.result 只用于结算，避免 work-sync 额外回合覆盖本轮答复）。
+  # 工具 description/guidance 承载「和更强模型同事多轮对话」的语义（顾问逐轮回应、
+  # 父侧核验/质问/追问）。官方
   # dsh-tool-subagent 的措辞写死在包里且是委派语义（"offload … so it does not
   # consume this conversation's context"），Config 又不出 `description`。
   # 用 `src` = 目录是为了带上 package.json 与 test.mjs；`patch = null`（默认）
@@ -915,13 +954,14 @@ const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
   toolConsult = mkBundle {
     name = "dsh-tool-consult";
     src = pluginsDir + "/consult";
-    meta.description = "Conversational synchronous thread consultation tool (ask): blocks on the first subagent activation result, continues the same child session by thread id through sendMessage + subagent/end, with multi-turn dialogue framing on both sides";
+    meta.description = "Conversational synchronous thread consultation tool (ask): captures each turn's reply by message id from the child session's events (activation.result only settles), continues the same child session by thread id through sendMessage + subagent/end, with multi-turn dialogue framing on both sides";
   };
 
   # 回归测试：假 ctx 驱动 apply()，覆盖对话 framing/guidance 归属、spawn 与 fork 的
   # 措辞差异、maxDepth 方向（1 才允许根委派）、首轮 caller delivery 返回
-  # {thread, reply}、续聊 resolveName+sendMessage+匹配 subagent/end、参数校验、
-  # 失败映射、取消路径、非可继续后端拒绝、提供方后到与移除。
+  # {thread, reply}、续聊 resolveName+sendMessage+按 messageId 捕获 session/event
+  # 及 subagent/end 结算、work-sync 额外回合不污染本轮答复、参数校验、失败映射、
+  # 取消路径、非可继续后端拒绝、提供方后到与移除。
   consultTest = upstreamPkgs.runCommand "dsh-tool-consult-test" {
     nativeBuildInputs = [ upstreamPkgs.nodejs-slim ];
   } ''
@@ -1021,6 +1061,28 @@ const run = () => DSH_CONFIG_EDIT_SCOPE.runInAsyncScope(callerRun);'
           fetchProvider: http
     '';
     meta.description = "Route-aware DeepSeek web search: official endpoint on deepseek-official/deepseek-account routes, relay gateway on every other route";
+  };
+
+  # BrowserOS neo 网页 provider：把 web_search / web_fetch 切到本机 neo 浏览器。
+  #
+  # 必须排在 webSearchRoute 之后：两者都写 `web` 行的 config（整块替换），后者的
+  # deepseek-route/http 作为 base 保留，本 bundle 的 patch 把 base 设为 browseros；
+  # 客户端 Settings 开关在 browseros 与 deepseek-route/http 之间切。禁用本 bundle
+  # 时它的 patch 消失，web 行自动回到 webSearchRoute 的默认 provider。
+  webBrowseros = mkBundle {
+    name = "@local/dsh-web-browseros";
+    src = pluginsDir + "/web-browseros";
+    patch = patchText "dsh-web-browseros" ''
+      - insert:
+          - id: web-browseros
+            name: '@local/dsh-web-browseros'
+            config: {}
+      - id: web
+        config:
+          searchProvider: browseros
+          fetchProvider: browseros
+    '';
+    meta.description = "BrowserOS neo web search and fetch providers, with a single Web UI mode switch";
   };
 
   # 内网免浏览器 token：上游 0.2.3-alpha.2 把凭证校验从 `admit()` 体内抽成
@@ -1521,7 +1583,7 @@ in
   ];
 
   # 单包回归测试的入口（`nix build .#checks.x86_64-linux.dsh-pi-process`）。
-  inherit consultTest piProcessTest toolConsult toolPiProcess webSearchRoute;
+  inherit consultTest piProcessTest toolConsult toolPiProcess webBrowseros webSearchRoute;
 
   # 分派逻辑的回归测试：假 ctx + 打桩 fetch，验证官方/relay 两条端点的选择与凭据就绪判断。
   webSearchRouteTest = upstreamPkgs.runCommand "dsh-web-search-route-test" {
@@ -1531,6 +1593,15 @@ in
     touch "$out"
   '';
 
-  # web profile 专属（浏览器半区）。
-  webBundles = [ modelSelectPlus webSearchRoute mcpBtwy ];
+  # BrowserOS neo provider 的回归测试：假 MCP server + 本地 HTTP server，不访问外网。
+  webBrowserosTest = upstreamPkgs.runCommand "dsh-web-browseros-test" {
+    nativeBuildInputs = [ upstreamPkgs.nodejs-slim ];
+  } ''
+    node ${webBrowseros}/lib/node_modules/@local/dsh-web-browseros/test.mjs
+    node ${./test-browser-handoff.mjs} ${mcpBtwy}/lib/node_modules/dsh-mcp-btwy/lib
+    touch "$out"
+  '';
+
+  # web profile 专属（浏览器半区）。dshDreaming 由模块按主机开关单独加入。
+  webBundles = [ modelSelectPlus webSearchRoute webBrowseros mcpBtwy ];
 }

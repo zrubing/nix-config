@@ -1,0 +1,127 @@
+diff -ruN a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js
+--- a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js	1970-01-01 08:00:01.000000000 +0800
++++ b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js	2026-12-15 15:58:35.058877594 +0800
+@@ -701,7 +701,7 @@
+ 				};
+ 				await this.ctx.llm.resolveCallConfig(selected);
+ 				agent.model.select(selected);
+-				this.ctx.agentDefaultModel.saveSelection(selected).catch((error) => {
++				if (request.persistDefault !== false) this.ctx.agentDefaultModel.saveSelection(selected).catch((error) => {
+ 					this.ctx.logger.warn(`session-controller: model selection changed for the Session but the default was not saved: ${String(error)}`);
+ 				});
+ 				return { selected: { ...selected } };
+diff -ruN a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js
+--- a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js	1970-01-01 08:00:01.000000000 +0800
++++ b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js	2026-12-15 15:58:35.061941340 +0800
+@@ -1988,6 +1988,7 @@
+   'provider': z.string().readonly(),
+   'model': z.string().readonly(),
+   'reasoningEffort': z.string().readonly().optional(),
++  'persistDefault': z.boolean().readonly().optional(),
+ }))
+ let _deepseek_ai_dsh_api_session_controller_session_selectModel_result$schema$value
+ const _deepseek_ai_dsh_api_session_controller_session_selectModel_result$schema = () => (_deepseek_ai_dsh_api_session_controller_session_selectModel_result$schema$value ??= z.object({
+@@ -2239,6 +2240,7 @@
+   'provider': z.string().readonly(),
+   'model': z.string().readonly(),
+   'reasoningEffort': z.string().readonly().optional(),
++  'persistDefault': z.boolean().readonly().optional(),
+ }))
+ let _deepseek_ai_dsh_api_session_controller_session_state_parameter_0_strict$schema$value
+ const _deepseek_ai_dsh_api_session_controller_session_state_parameter_0_strict$schema = () => (_deepseek_ai_dsh_api_session_controller_session_state_parameter_0_strict$schema$value ??= z.strictObject({
+@@ -2799,13 +2801,13 @@
+             mode: 'strict',
+             typeSymbol: '@deepseek-ai/dsh-api-session-controller/types#SessionSelectModelRequest',
+             create: _deepseek_ai_dsh_api_session_controller_session_selectModel_parameter_0$schema,
+-            jsonSchema: {"type":"object","properties":{"sessionId":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoningEffort":{"type":"string"}},"required":["sessionId","provider","model"],"additionalProperties":true},
++            jsonSchema: {"type":"object","properties":{"sessionId":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoningEffort":{"type":"string"},"persistDefault":{"type":"boolean"}},"required":["sessionId","provider","model"],"additionalProperties":true},
+           },
+           strictCodec: {
+             mode: 'strict',
+             typeSymbol: '@deepseek-ai/dsh-api-session-controller/types#SessionSelectModelRequest',
+             create: _deepseek_ai_dsh_api_session_controller_session_selectModel_parameter_0_strict$schema,
+-            jsonSchema: {"type":"object","properties":{"sessionId":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoningEffort":{"type":"string"}},"required":["sessionId","provider","model"],"additionalProperties":false},
++            jsonSchema: {"type":"object","properties":{"sessionId":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoningEffort":{"type":"string"},"persistDefault":{"type":"boolean"}},"required":["sessionId","provider","model"],"additionalProperties":false},
+           },
+         },
+       ],
+@@ -4043,7 +4045,7 @@
+           },
+           {
+             "name": "SessionSelectModelRequest",
+-            "declaration": "export interface SessionSelectModelRequest extends ModelSelection {\n    readonly sessionId: SessionId;\n}"
++            "declaration": "export interface SessionSelectModelRequest extends ModelSelection {\n    readonly sessionId: SessionId;\n    readonly persistDefault?: boolean;\n}"
+           },
+           {
+             "name": "SessionSelectModelValue",
+diff -ruN a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js
+--- a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js	1970-01-01 08:00:01.000000000 +0800
++++ b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js	2026-12-15 15:58:35.062951245 +0800
+@@ -1988,6 +1988,7 @@
+   'provider': z.string().readonly(),
+   'model': z.string().readonly(),
+   'reasoningEffort': z.string().readonly().optional(),
++  'persistDefault': z.boolean().readonly().optional(),
+ }))
+ let _deepseek_ai_dsh_api_session_controller_session_selectModel_result$schema$value
+ const _deepseek_ai_dsh_api_session_controller_session_selectModel_result$schema = () => (_deepseek_ai_dsh_api_session_controller_session_selectModel_result$schema$value ??= z.object({
+@@ -2239,6 +2240,7 @@
+   'provider': z.string().readonly(),
+   'model': z.string().readonly(),
+   'reasoningEffort': z.string().readonly().optional(),
++  'persistDefault': z.boolean().readonly().optional(),
+ }))
+ let _deepseek_ai_dsh_api_session_controller_session_state_parameter_0_strict$schema$value
+ const _deepseek_ai_dsh_api_session_controller_session_state_parameter_0_strict$schema = () => (_deepseek_ai_dsh_api_session_controller_session_state_parameter_0_strict$schema$value ??= z.strictObject({
+@@ -2799,13 +2801,13 @@
+             mode: 'strict',
+             typeSymbol: '@deepseek-ai/dsh-api-session-controller/types#SessionSelectModelRequest',
+             create: _deepseek_ai_dsh_api_session_controller_session_selectModel_parameter_0$schema,
+-            jsonSchema: {"type":"object","properties":{"sessionId":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoningEffort":{"type":"string"}},"required":["sessionId","provider","model"],"additionalProperties":true},
++            jsonSchema: {"type":"object","properties":{"sessionId":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoningEffort":{"type":"string"},"persistDefault":{"type":"boolean"}},"required":["sessionId","provider","model"],"additionalProperties":true},
+           },
+           strictCodec: {
+             mode: 'strict',
+             typeSymbol: '@deepseek-ai/dsh-api-session-controller/types#SessionSelectModelRequest',
+             create: _deepseek_ai_dsh_api_session_controller_session_selectModel_parameter_0_strict$schema,
+-            jsonSchema: {"type":"object","properties":{"sessionId":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoningEffort":{"type":"string"}},"required":["sessionId","provider","model"],"additionalProperties":false},
++            jsonSchema: {"type":"object","properties":{"sessionId":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoningEffort":{"type":"string"},"persistDefault":{"type":"boolean"}},"required":["sessionId","provider","model"],"additionalProperties":false},
+           },
+         },
+       ],
+diff -ruN a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/commands.js b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/commands.js
+--- a/node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/commands.js	1970-01-01 08:00:01.000000000 +0800
++++ b/node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/commands.js	2026-12-15 15:58:35.059188369 +0800
+@@ -173,7 +173,7 @@
+                 };
+                 await this.ctx.llm.resolveCallConfig(selected);
+                 agent.model.select(selected);
+-                void this.ctx.agentDefaultModel.saveSelection(selected).catch((error) => {
++                if (request.persistDefault !== false) void this.ctx.agentDefaultModel.saveSelection(selected).catch((error) => {
+                     this.ctx.logger.warn(`session-controller: model selection changed for the Session but the default was not saved: ${String(error)}`);
+                 });
+                 return { selected: { ...selected } };
+diff -ruN a/node_modules/@deepseek-ai/dsh-api-session-controller/src/commands.ts b/node_modules/@deepseek-ai/dsh-api-session-controller/src/commands.ts
+--- a/node_modules/@deepseek-ai/dsh-api-session-controller/src/commands.ts	1970-01-01 08:00:01.000000000 +0800
++++ b/node_modules/@deepseek-ai/dsh-api-session-controller/src/commands.ts	2026-12-15 15:58:35.059324326 +0800
+@@ -176,7 +176,7 @@
+         }
+         await this.ctx.llm.resolveCallConfig(selected)
+         agent.model.select(selected)
+-        void this.ctx.agentDefaultModel.saveSelection(selected).catch((error: unknown) => {
++        if (request.persistDefault !== false) void this.ctx.agentDefaultModel.saveSelection(selected).catch((error: unknown) => {
+           this.ctx.logger.warn(
+             `session-controller: model selection changed for the Session but the default was not saved: ${String(error)}`,
+           )
+diff -ruN a/node_modules/@deepseek-ai/dsh-api-session-controller/src/types.ts b/node_modules/@deepseek-ai/dsh-api-session-controller/src/types.ts
+--- a/node_modules/@deepseek-ai/dsh-api-session-controller/src/types.ts	1970-01-01 08:00:01.000000000 +0800
++++ b/node_modules/@deepseek-ai/dsh-api-session-controller/src/types.ts	2026-12-15 15:58:35.059465011 +0800
+@@ -230,6 +230,8 @@
+ /** Session model-selection request. */
+ export interface SessionSelectModelRequest extends ModelSelection {
+   readonly sessionId: SessionId
++  /** Save this selection as the deployment default (default: true). */
++  readonly persistDefault?: boolean
+ }
+ 
+ /** Accepted model selection after Host resolution. */

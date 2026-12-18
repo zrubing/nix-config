@@ -1,0 +1,11 @@
+diff -u a/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js b/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js
+--- a/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js
+@@ -1548,6 +1548,7 @@
+ function transportCode(message) {
+ 	if (/\btime(?:d)?\s*out\b|timeout/i.test(message)) return "TIMEOUT";
+ 	if (/stream ended (?:before|without)\b/i.test(message)) return "TRANSPORT";
++	if (/upstream[ _-]+(?:http\/?2[ _-]+stream[ _-]+(?:failed|error)|response[ _-]+stream[ _-]+(?:was[ _-]+)?interrupted)/i.test(message)) return "TRANSPORT";
+ 	if (/\b(?:network|connection|socket|fetch)\b|\bECONN[A-Z]+\b/i.test(message) || /\b(?:other side closed|HTTP2 request did not get a response|WebSocket closed unexpectedly)\b/i.test(message) || /\bterminated\b|premature close/i.test(message)) return "TRANSPORT";
+ }
+ /**

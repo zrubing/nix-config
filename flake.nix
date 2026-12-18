@@ -424,12 +424,14 @@
       packages.x86_64-linux = (snowfall.packages.x86_64-linux or { }) // {
         dsh-tool-pi-process = dshLocalForTests.toolPiProcess;
         dsh-tool-consult = dshLocalForTests.toolConsult;
+        dsh-web-browseros = dshLocalForTests.webBrowseros;
         dsh-web-search-route = dshLocalForTests.webSearchRoute;
         dsh-search-mcp = dshSearchMcp.package;
       };
       checks.x86_64-linux = (snowfall.checks.x86_64-linux or { }) // {
         dsh-pi-process = dshLocalForTests.piProcessTest;
         dsh-consult = dshLocalForTests.consultTest;
+        dsh-web-browseros = dshLocalForTests.webBrowserosTest;
         dsh-web-search-route = dshLocalForTests.webSearchRouteTest;
         dsh-search-mcp = dshSearchMcp.test;
 

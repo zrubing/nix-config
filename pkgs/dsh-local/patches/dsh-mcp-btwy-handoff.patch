@@ -1,0 +1,122 @@
+--- a/lib/protocol.js
++++ b/lib/protocol.js
+@@ -9,6 +9,8 @@
+  * @module dsh-mcp-server/protocol
+  */
+
++import { gatewayRoute as verifyRoute } from './browser-handoff.js'
++
+ /** JSON-RPC version marker required on every message. */
+ export const JSONRPC_VERSION = '2.0'
+
+@@ -246,7 +248,8 @@
+       : { ...(context ?? {}), progressToken }
+     let outcome
+     try {
+-      outcome = await this.callTool(name, args, toolContext)
++      const gatewayRoute = verifyRoute(name, args, params._meta)
++      outcome = await this.callTool(name, args, gatewayRoute ? { ...toolContext, gatewayRoute } : toolContext)
+     } catch (error) {
+       if (error instanceof McpError && error.code === ERROR_CODES.methodNotFound) throw error
+       // An unknown tool name is a malformed request, not a transport failure.
+--- a/lib/dsh-capabilities.js
++++ b/lib/dsh-capabilities.js
+@@ -11,6 +11,7 @@
+  */
+
+ import { randomUUID } from 'node:crypto'
++import { createBrowserHandoffs } from './browser-handoff.js'
+ import { statSync } from 'node:fs'
+ import { isAbsolute, resolve as resolvePath } from 'node:path'
+
+@@ -563,7 +564,9 @@
+    * The fold helpers are module-level; the live log, ownership registry, and
+    * request hooks are injected so this module keeps the service lookup.
+    */
++  const handoffs = createBrowserHandoffs(ctx)
+   const { parkedRequests, parkedList, releaseParked } = createRequestHelpers({
++    handoffs,
+     ctx,
+     logger,
+     sessionMessages,
+@@ -1625,7 +1628,7 @@
+       // the session's cwd is what DSH uses as its workspace-write root.
+       if (context?.authority?.internal) cwd = clampInternalCwd(context.authority, requestedCwd ? cwd : undefined)
+       const agentPreset = typeof args.agentPreset === 'string' && args.agentPreset ? args.agentPreset : undefined
+-      const outcome = await runTurn({
++      const outcome = await handoffs.dispatch({
+         sessionId,
+         prompt,
+         create: true,
+@@ -1638,7 +1641,7 @@
+         signal: context?.signal,
+         authority: context?.authority,
+         onEvent: createProgressReporter(context),
+-      })
++      }, context, runTurn)
+       // Attribution is recorded only after the Host admitted the prompt, so a
+       // rejected call never claims a session it did not create.
+       const owner = recordOwnership(sessionId, context?.caller, { cwd, agentPreset })
+@@ -1657,7 +1660,7 @@
+       const mode = args.mode === 'steer' || args.mode === 'queue' || args.mode === 'interrupt'
+         ? args.mode
+         : undefined
+-      const outcome = await runTurn({
++      const outcome = await handoffs.dispatch({
+         sessionId,
+         prompt,
+         create: false,
+@@ -1669,7 +1672,7 @@
+         signal: context?.signal,
+         authority: context?.authority,
+         onEvent: createProgressReporter(context),
+-      })
++      }, context, runTurn)
+       // A session with no recorded owner — one the GUI or an older build made —
+       // is adopted by the first caller that drives it.
+       const owner = recordOwnership(sessionId, context?.caller, {}, { adopt: true })
+@@ -2206,6 +2209,7 @@
+     },
+
+     async dsh_answer_request(args, context) {
++      if (context?.gatewayRoute && answerQuestions) return handoffs.answer(args, context)
+       const requestId = typeof args.requestId === 'string' ? args.requestId.trim() : ''
+       if (!requestId) throw new McpError(ERROR_CODES.invalidParams, '"requestId" is required; list ids with dsh_list_requests.')
+       if (!answerApprovals && !answerQuestions) {
+@@ -2280,14 +2284,15 @@
+       const sessionId = String(args.sessionId ?? '')
+       if (!sessionId) throw new McpError(ERROR_CODES.invalidParams, '"sessionId" is required.')
+       assertCallerMay(sessionId, context?.caller)
++      const watcher = handoffs.watch(sessionId, context, createProgressReporter(context))
+       const waited = await waitForTurn(sessionId, {
+         timeoutMs: numberArg(args.timeoutMs, turnTimeoutMs, { min: 1000, max: 24 * 60 * 60 * 1000 }),
+         limit: numberArg(args.limit, 0, { min: 0, max: 5000 }),
+         signal: context?.signal,
+-        onEvent: createProgressReporter(context),
++        onEvent: watcher.progress,
+       })
+       const owner = ownerSummary(sessionId)
+-      const payload = { ...waited, ...(owner ? { owner, mine: owner.id === context?.caller?.id } : {}) }
++      const payload = { ...watcher.result(waited), ...(owner ? { owner, mine: owner.id === context?.caller?.id } : {}) }
+       return { text: JSON.stringify(payload, null, 2), structuredContent: payload }
+     },
+
+--- a/lib/capabilities/requests.js
++++ b/lib/capabilities/requests.js
+@@ -212,6 +212,7 @@
+  */
+ export function createRequestHelpers({
+   ctx,
++  handoffs,
+   logger = () => {},
+   sessionMessages,
+   sessionOwners,
+@@ -332,6 +333,8 @@
+
+   /** Park a user question and race it against the deployment's other answerers. */
+   async function answerQuestion(request, next) {
++    const card = request?.signal?.[Symbol.for('dsh.browseros.handoff')]
++    if (card) return answerQuestions && handoffs ? handoffs.ask(request, card, next) : next()
+     const sessionId = request?.agent?.session?.id
+     if (!answerQuestions || !answersSession(sessionId)) return next()
+     // A timed question carries its call id on the request; a plain blocking one does
