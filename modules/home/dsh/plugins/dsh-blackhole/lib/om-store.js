@@ -122,6 +122,14 @@ function normalizeModelArray(v) {
   return v.map((m) => normalizeModel(m, null)).filter(Boolean);
 }
 
+// The config file is owned by Home Manager. A slash command can temporarily
+// override memory for this process. Explicit environment settings win.
+let memoryOverride;
+export function setMemoryOverride(enabled) {
+  memoryOverride = enabled;
+  return loadConfig().memory;
+}
+
 export function loadConfig() {
   const cfg = { ...DEFAULT_CONFIG };
   try {
@@ -153,6 +161,7 @@ export function loadConfig() {
     }
   } catch { /* missing or invalid config -> defaults */ }
 
+  if (memoryOverride !== undefined) cfg.memory = memoryOverride;
   // Env overrides (mirrors pi's PI_BLACKHOLE_* behavior, minimal subset).
   if (process.env.PI_BLACKHOLE_COMPACTION) {
     const v = process.env.PI_BLACKHOLE_COMPACTION.trim().toLowerCase();
@@ -164,18 +173,6 @@ export function loadConfig() {
     else if (["0", "false", "no", "off"].includes(v)) cfg.memory = false;
   }
   return cfg;
-}
-
-export function saveConfig(next) {
-  try {
-    mkdirSync(blackholeDir(), { recursive: true });
-    const current = loadConfig();
-    const merged = { ...current, ...next };
-    writeFileSync(configFile(), `${JSON.stringify(merged, null, 2)}\n`);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 // The journal and its cursors share one atomic replacement. Never treat a

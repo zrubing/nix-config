@@ -7,7 +7,7 @@
 // full pipeline status; /blackhole-recall reuses the `recall` tool's engine.
 
 import { recallExecute, createImageText } from "./recall.js";
-import { loadConfig, loadLedger, ledgerStats, saveConfig, cleanupOrphans, blackholeDir, configFile } from "./om-store.js";
+import { loadConfig, loadLedger, ledgerStats, setMemoryOverride, cleanupOrphans, configFile } from "./om-store.js";
 import { runPipeline, flushAndRun } from "./om.js";
 import { renderSummary, parseRecallModifiers } from "./core/recall.js";
 
@@ -52,14 +52,15 @@ function renderConfig() {
     `compaction: ${cfg.compaction}`,
     `observeAfterTokens: ${cfg.observeAfterTokens}`,
     `reflectAfterTokens: ${cfg.reflectAfterTokens}`,
-    `compactAfterTokens: ${cfg.compactAfterTokens}`,
+    "Context compaction thresholds follow DSH model policies.",
     `observationsPoolMaxTokens: ${cfg.observationsPoolMaxTokens}`,
     `observerChunkMaxTokens: ${cfg.observerChunkMaxTokens}`,
     `observer model: ${cfg.observerModel?.provider}/${cfg.observerModel?.id}`,
     `reflector model: ${cfg.reflectorModel?.provider}/${cfg.reflectorModel?.id}`,
     `dropper model: ${cfg.dropperModel?.provider}/${cfg.dropperModel?.id}`,
     "",
-    "Edit the file directly, or use /blackhole om-off | om-on to toggle memory.",
+    "Persistent settings: Home Manager modules.dsh.blackhole.settings.",
+    "Temporary for this process: /blackhole om-off | om-on | om-reset. PI_BLACKHOLE_MEMORY takes priority.",
   ];
   return lines.join("\n");
 }
@@ -67,17 +68,14 @@ function renderConfig() {
 function apply(ctx, config) {
   ctx.commands.register({
     name: "blackhole",
-    description: "Flush pending observational memory, run the pipeline, or toggle memory (om-off/om-on, configure, cleanup).",
+    description: "Flush memory, configure, cleanup, or temporarily toggle memory (om-off/om-on/om-reset).",
     handler: async (invocation) => {
       const agent = invocation.agent;
       const sub = (invocation.rawInput ?? "").trim().split(/\s+/)[0] ?? "";
-      if (sub === "om-off") {
-        saveConfig({ memory: false });
-        return { kind: "success", text: "Observational memory disabled (memory: false)." };
-      }
-      if (sub === "om-on") {
-        saveConfig({ memory: true });
-        return { kind: "success", text: "Observational memory enabled (memory: true)." };
+      if (["om-off", "om-on", "om-reset"].includes(sub)) {
+        const enabled = setMemoryOverride(sub === "om-reset" ? undefined : sub === "om-on");
+        const action = sub === "om-reset" ? "override cleared" : "temporary override";
+        return { kind: "success", text: `Memory ${enabled ? "on" : "off"} in this process (${action}). PI_BLACKHOLE_MEMORY takes priority.` };
       }
       if (sub === "configure") {
         return { kind: "success", text: renderConfig() };

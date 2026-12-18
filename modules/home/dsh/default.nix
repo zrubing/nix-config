@@ -1342,6 +1342,31 @@ let
               contextWindow: 1050000
   '';
 
+  # 只管理 OM。主会话实际触发 /compact 的压力阈值仍取自下方的 compactionPolicies。
+  blackholeConfig =
+    let
+      fallbackModels = [ { provider = "codebuddy-cli"; id = "deepseek-v4.1-flash"; } ];
+    in
+    lib.recursiveUpdate {
+      # 三个阶段默认继承 model。未指定 thinking 时跟随路由默认值。
+      model = { provider = "deepseek-relay"; id = "deepseek-flash"; };
+      observerFallbackModels = fallbackModels;
+      reflectorFallbackModels = fallbackModels;
+      dropperFallbackModels = fallbackModels;
+      observeAfterTokens = 15000;
+      reflectAfterTokens = 25000;
+      observerChunkMaxTokens = 40000;
+      observerPreambleMaxTokens = 0;
+      observationsPoolMaxTokens = 20000;
+      observationsPoolTargetTokens = 10000;
+      reflectionsPoolMaxTokens = 10000;
+      reflectorInputMaxTokens = 80000;
+      dropperInputMaxTokens = 80000;
+      dropperPressureThreshold = 0.7;
+      dropperPoolFullnessThreshold = 0.1;
+      agentMaxTurns = 16;
+    } cfg.blackhole.settings;
+
   # 压缩策略（按 provider/model 的阈值）。阈值本身声明在 routes.nix 的模型元数据里，
   # 这里只把「哪些 route 的哪些模型」映射成 dsh 的 provider/model 二元组 + 比率。
   #
@@ -1418,6 +1443,19 @@ in
 {
   options.${namespace}.modules.dsh = with lib; {
     enable = mkEnableOption "DeepSeek Harness (dsh)";
+
+    blackhole.settings = mkOption {
+      type = types.submodule {
+        freeformType = types.attrsOf (pkgs.formats.json { }).type;
+        options = {
+          memory = mkOption { type = types.bool; default = true; };
+          compaction = mkOption { type = types.enum [ "auto" "manual" "off" ]; default = "auto"; };
+          sessionFallback = mkOption { type = types.bool; default = true; };
+        };
+      };
+      default = { };
+      description = "Overrides for the shared Blackhole memory settings. Use provider names only, never credentials.";
+    };
 
     web.enable = mkOption {
       type = types.bool;
@@ -1570,6 +1608,37 @@ in
       # 与 gateway 的 PATH 里都排在系统 profile 前面，这里放一个指向本代 dsh 的
       # 软链，先遮住旧 wrapper；系统 switch 后两份指向同一个包，无副作用。
       home.file.".local/bin/dsh".source = "${dshPackage}/bin/dsh";
+
+      # 单独托管配置，保留同目录的会话账本与 pending 文件。
+      home.file.".dsh/blackhole/config.json" = {
+        text = builtins.toJSON blackholeConfig;
+        force = true;
+      };
+      # 首次接管时先保留旧文件，备份不能以 .json 结尾（cleanup 会扫描会话账本）。
+      home.activation.dshBlackholeMigration = inputs.home-manager.lib.hm.dag.entryBetween
+        [ "linkGeneration" ] [ "writeBoundary" ] ''
+          (
+            target="$HOME/.dsh/blackhole/config.json"
+            backup="$target.pre-nix.bak"
+            if [[ -L "$target" ]]; then
+              if [[ $(readlink "$target") != ${builtins.storeDir}/*-home-manager-files/.dsh/blackhole/config.json ]]; then
+                echo "Blackhole: refusing to replace unmanaged link $target" >&2
+                exit 1
+              fi
+            elif [[ -e "$target" ]]; then
+              if [[ ! -f "$target" || -L "$backup" || ( -e "$backup" && ! "$target" -ef "$backup" ) ]]; then
+                echo "Blackhole: cannot safely back up $target to $backup" >&2
+                exit 1
+              fi
+              # 与 linkGeneration 使用同一目标。激活中断时旧配置仍在原位，重试可复用备份。
+              files=$(readlink -e "$newGenPath/home-files")
+              if [[ ! -e "$backup" ]]; then
+                run ln -T -- "$target" "$backup"
+              fi
+              run ln -sTf -- "$files/.dsh/blackhole/config.json" "$target"
+            fi
+          )
+        '';
 
       # 文本/源码文件默认用 emacs（用户默认 editor）打开。dsh-web 服务现带
       # WAYLAND_DISPLAY（has_display=true），xdg-open 走 mime 查找而非 BROWSER 兜底；

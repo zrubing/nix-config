@@ -562,6 +562,32 @@ assert.ok(dropped.length > 0 && dropped.length <= 9);
 assert.ok(dropped.every(o => o.relevance === "low"));
 console.log("ok 24: real drop proposals respect upstream pool-wide cap");
 
+const { apply: registerCommands } = await import("./lib/commands.js");
+const commands = new Map();
+registerCommands({ commands: { register: cmd => commands.set(cmd.name, cmd.handler) } });
+const command = rawInput => commands.get("blackhole")({ rawInput });
+const managedConfig = path.join(home, "managed-config");
+const configText = JSON.stringify({ ...baseConfig, memory: false });
+fs.writeFileSync(managedConfig, configText, { mode: 0o444 });
+fs.renameSync(configPath, path.join(home, "config.bak"));
+fs.symlinkSync(managedConfig, configPath);
+assert.match((await command("om-on")).text, /Memory on/);
+assert.equal(omStore.loadConfig().memory, true);
+assert.match((await command("om-reset")).text, /Memory off/);
+process.env.PI_BLACKHOLE_MEMORY = "false";
+assert.match((await command("om-on")).text, /Memory off/);
+delete process.env.PI_BLACKHOLE_MEMORY;
+assert.equal(omStore.loadConfig().memory, true);
+assert.match((await command("om-off")).text, /Memory off/);
+assert.equal(omStore.loadConfig().memory, false);
+await command("om-reset");
+assert.equal(fs.readlinkSync(configPath), managedConfig);
+assert.equal(fs.readFileSync(configPath, "utf8"), configText);
+saveLedger("writable", { observations: pool });
+assert.equal(loadLedger("writable").observations.length, pool.length);
+fs.renameSync(path.join(home, "config.bak"), configPath);
+console.log("ok 25: read-only config, temporary memory switches and writable ledgers");
+
 if (process.argv.includes("--with-host")) {
   await import("./lib/index.js");
   const { BlackholeCompactionEngine } = await import("./lib/compaction.js");
@@ -576,5 +602,5 @@ if (process.argv.includes("--with-host")) {
   assert.match(next.summary[0].text, /第一条/);
   assert.match(next.summary[0].text, /next goal/);
   assert.doesNotMatch(next.summary[0].text, /<compacted-summary>/);
-  console.log("ok 25: host import and idempotent multi-block checkpoints");
+  console.log("ok 26: host import and idempotent multi-block checkpoints");
 }
