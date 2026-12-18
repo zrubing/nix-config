@@ -41,6 +41,19 @@ Google 搜索页允许验证后新增 `sei` 和 `google_abuse` 参数，搜索�
 待处理页面只保存在当前进程中，服务重启后需要重新发起任务。子代理无法直接发问时向父代理报告。
 这些规则只适用于本插件处理的 `web_search` 和 `web_fetch`，不改变直接操作浏览器的交接流程。
 
+### Hermes 私聊接管
+
+启用 `HERMES_DSH_HANDOFF` 的 Hermes Gateway 会把来自 Telegram 私聊的 `dsh_run_prompt`
+和 `dsh_continue_session` 转成后台任务。watcher 默认每 20 秒检查一次，按原私聊、话题和
+配置投递接管卡片。每批一张卡片，显示站点和数量，链接由所在机器的 `neo-takeover-url` 生成。
+请在原标签页里完成验证，再在 Telegram 或 DSH Web 任选一端确认。首次有效答复会让另一端
+失效，Telegram 在下一次轮询时同步状态。复查完成后卡片显示实际读回数量和失败原因。
+
+网关通过 MCP 元数据签名，密钥在服务启动时写入私有运行目录，普通模型工具参数无法确认。
+此机制依赖同一台机器上的可信进程，拥有同一系统用户权限的程序也能读取运行目录。
+DSH 对仍在执行和结束后两分钟内的已绑定任务限制 `wait` 和 `continue` 的来源。
+网关重启会丢失 watcher 和按钮状态。若 DSH 仍在等待，可从 DSH Web 回答。
+
 ## Web UI 开关
 
 客户端半区在 Settings 增加 `BrowserOS neo 网页工具` 小节（`settings.section`），

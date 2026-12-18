@@ -1,0 +1,232 @@
+--- a/gateway/dsh_watch.py
++++ b/gateway/dsh_watch.py
+@@ -48,4 +48,6 @@
+ from typing import Any, Optional
+
++from gateway.dsh_handoff import BrowserCards, private_origin
++
+ logger = logging.getLogger("gateway.dsh_watch")
+
+@@ -60,10 +62,5 @@
+ # had not started. Once the session has been seen running this stops applying.
+ _ATTACH_GRACE_S = 60.0
+-
+-# The prompt is the only human label a session has before its id exists: ``dsh_run_prompt`` has
+-# no session id at ``tool.started``, and ``tool.completed`` carries the result but not the
+-# arguments. Started runs queue their label here and the next returning run takes the oldest.
+-_LABELS_LOCK = threading.Lock()
+-_LABELS: "collections.deque[dict]" = collections.deque(maxlen=16)
++_WATCH_LOCK = threading.Lock()
+
+ _HEADER_RUNNING = "⏳ DSH 任务运行中"
+@@ -73,14 +70,4 @@
+
+
+-def _remember_label(args: dict) -> None:
+-    with _LABELS_LOCK:
+-        _LABELS.append(args if isinstance(args, dict) else {})
+-
+-
+-def _take_label() -> dict:
+-    with _LABELS_LOCK:
+-        return _LABELS.popleft() if _LABELS else {}
+-
+-
+ def _watch_config() -> dict:
+     """``dsh.background_watch`` from config.yaml, with the defaults the gateway ships with."""
+@@ -209,5 +196,4 @@
+             entry_args = _entry_arguments(entry)
+             if name == "dsh_run_prompt":
+-                _remember_label(entry_args)
+                 continue
+             session_id = str(entry_args.get("sessionId") or "").strip()
+@@ -232,11 +218,10 @@
+             continue
+         name = _short_name(entry.get("name"))
+-        # The label queue is filled in call order at tool.started, so the batch pops its own
+-        # labels in the same order the entries come back.
+-        label_args = _take_label() if name == "dsh_run_prompt" else {}
++        if name not in _DETACHED_TOOLS:
++            continue
+         _register(
+             progress,
+             session_id,
+-            label=_label_from(label_args, session_id),
++            label=_label_from({}, session_id),
+             wake=True,
+             attach=False,
+@@ -255,5 +240,4 @@
+         args = args if isinstance(args, dict) else {}
+         if short == "dsh_run_prompt":
+-            _remember_label(args)
+             return
+         session_id = str(args.get("sessionId") or "").strip()
+@@ -284,4 +268,6 @@
+     by the call itself, so a second copy as a wake turn would be a duplicate answer.
+     """
++    if private_origin(progress._ctx.source):
++        return
+     _register(
+         progress,
+@@ -304,5 +290,4 @@
+             return
+         payload = _inner_payload(result_text)
+-        args = _take_label() if short == "dsh_run_prompt" else {}
+         if not payload or payload.get("status") != "started":
+             return
+@@ -313,5 +298,5 @@
+             progress,
+             session_id,
+-            label=_label_from(args, session_id),
++            label=_label_from({}, session_id),
+             wake=True,
+             attach=False,
+@@ -334,28 +319,33 @@
+             logger.info("DSH watch: disabled by dsh.background_watch.enabled; not watching %s", session_id)
+             return
+-        tasks = getattr(runner, "_dsh_watch_tasks", None)
+-        if tasks is None:
+-            tasks = {}
+-            runner._dsh_watch_tasks = tasks
+-        current = tasks.get(session_id)
+-        if current is not None and not current.done():
+-            logger.info("DSH watch: %s is already watched; keeping the running watcher", session_id)
+-            return
++        key = _bubble_key(source, session_id)
+         watcher = DshWatch(
+             runner=runner, source=source, session_id=session_id, config=config,
+             label=label, wake=wake, attach=attach,
+         )
+-        future = progress._schedule(watcher.run(), f"dsh watch {session_id}")
+-        if future is None:
+-            logger.info("DSH watch: could not schedule a watcher for %s", session_id)
+-            return
+-        tasks[session_id] = future
+
+-        def _forget(done, sid=session_id):
+-            if tasks.get(sid) is done:
+-                tasks.pop(sid, None)
+-
+-        with contextlib.suppress(Exception):
+-            future.add_done_callback(_forget)
++        def _retire(version=None):
++            with _WATCH_LOCK:
++                if version is not None and watcher.version != version:
++                    return False
++                if tasks.get(key) is watcher:
++                    tasks.pop(key, None)
++                return True
++
++        watcher.retire = _retire
++        with _WATCH_LOCK:
++            tasks = getattr(runner, "_dsh_watch_tasks", None)
++            if tasks is None:
++                tasks = runner._dsh_watch_tasks = {}
++            current = tasks.get(key)
++            if current is not None:
++                if private_origin(source):
++                    current.version += 1
++                return
++            future = progress._schedule(watcher.run(), f"dsh watch {session_id}")
++            if future is None:
++                return
++            tasks[key] = watcher
++        future.add_done_callback(lambda _: _retire())
+         logger.info(
+             "DSH watch: started for %s (%s)",
+@@ -374,5 +364,5 @@
+
+ def _bubble_key(source, session_id: str) -> str:
+-    return f"{getattr(source, 'chat_id', '')}:{session_id}"
++    return repr((source.platform, source.profile, source.chat_id, source.user_id, source.thread_id, session_id))
+
+
+@@ -424,4 +414,6 @@
+         self.metadata = None
+         self.message_id = None
++        self.version = 0
++        self.retire = lambda version=None: True
+
+     # -- lifecycle ---------------------------------------------------------
+@@ -442,12 +434,19 @@
+             return
+         self.metadata = self.runner._thread_metadata_for_source(self.source)
++        self.browser_cards = BrowserCards(self)
+         await self._open_bubble()
+         render = asyncio.create_task(self._render_loop())
+         try:
+-            final = await self._poll_loop()
++            while True:
++                version = self.version
++                final = await self._poll_loop()
++                if self.retire(version):
++                    break
+         finally:
++            self.retire()
+             render.cancel()
+             with contextlib.suppress(asyncio.CancelledError):
+                 await render
++            await self.browser_cards.close()
+         await self._finish(final)
+
+@@ -531,4 +530,5 @@
+             if payload is None:
+                 return {"status": "error", "error": "dsh_wait_session returned an unparseable payload"}
++            await self.browser_cards.update(payload)
+             status = str(payload.get("status") or "")
+             if status == "timedOut":
+@@ -569,9 +569,10 @@
+                     return payload
+                 found = _inner_payload(text) or {}
++                await self.browser_cards.update(found)
+                 status = str(found.get("status") or "")
+                 if status == "timedOut":
+                     self.saw_live = True
+                     return None
+-                if status == "completed":
++                if status in ("completed", "error"):
+                     # The prompt landed and its turn already ended while we waited.
+                     self.saw_live = True
+@@ -583,7 +584,12 @@
+             return payload
+         found = _inner_payload(text) or {}
++        await self.browser_cards.update(found)
+         if found.get("status") == "timedOut":
+             self.saw_live = True
+             return None
++        if found.get("status") == "error":
++            return {**found, "error": found.get("error") or found.get("note") or "DSH 后续回合失败"}
++        if found.get("status") == "completed" and (found.get("text") or self.browser_cards.origin):
++            return found
+         return payload
+
+@@ -602,6 +608,7 @@
+
+         async def _call():
++            args = {"sessionId": self.session_id, "timeoutMs": budget}
+             result = await session.call_tool(
+-                "dsh_wait_session", {"sessionId": self.session_id, "timeoutMs": budget},
++                "dsh_wait_session", args, meta=self.browser_cards.wait_meta(args),
+                 progress_callback=self._on_progress,
+             )
+--- a/tools/mcp/handlers.py
++++ b/tools/mcp/handlers.py
+@@ -524,4 +524,7 @@
+     # ``notifications/progress``; without one the server must stay silent.
+     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
++    if server_name == 'dsh' and tool_name in ('dsh_run_prompt', 'dsh_continue_session'):
++        from gateway.dsh_handoff import bind_dispatch
++        args = bind_dispatch(tool_name, args, extra)
+     _call_coro = _call_tool_answering_input(server.session, server_name, tool_name, args, extra)
+     _watch_children = getattr(server, "_watch_stdio_children", None)
+--- a/plugins/platforms/telegram/adapter.py
++++ b/plugins/platforms/telegram/adapter.py
+@@ -4329,4 +4329,8 @@
+         query = self._dm_prompt_index.track(query, self._bot)
+         data = query.data or ""
++        if data.startswith("dshb:"):
++            from gateway.dsh_handoff import callback
++            await callback(self, query)
++            return
+         cb = self._callback_ctx(query)
+         # Model picker / generic choice picker (/reasoning, /fast) need a chat id.

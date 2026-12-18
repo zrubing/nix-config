@@ -64,6 +64,10 @@ let
       postPatch = (old.postPatch or "") + ''
         patch -p1 < ${./patches/hermes-progress-lines.patch}
         patch -p1 < ${./patches/hermes-dsh-watch.patch}
+        patch -p1 < ${./patches/hermes-dsh-handoff.patch}
+        cp ${./dsh_handoff.py} gateway/dsh_handoff.py
+        PYTHONPATH="$PWD:$PWD/plugins/platforms/telegram" \
+          ${pkgs.python3.withPackages (ps: [ ps.python-telegram-bot ])}/bin/python -B ${./test_dsh_handoff.py}
       '';
     });
   };
@@ -466,9 +470,13 @@ in
       Install.WantedBy = [ "default.target" "hermes-config.service" ];
       Service = {
         Type = "simple";
+        RuntimeDirectory = "hermes-dsh";
+        RuntimeDirectoryMode = "0700";
+        ExecStartPre = "${pkgs.coreutils}/bin/dd if=/dev/urandom of=%t/hermes-dsh/key bs=32 count=1 status=none";
         ExecStart = "${hermesWrapped}/bin/hermes gateway run";
         Environment = [
           "HERMES_HOME=%h/.hermes"
+          "HERMES_DSH_HANDOFF=1"
           # gateway 的 terminal 工具与 MCP 子进程都从这里找二进制；systemd user
           # service 默认 PATH 不含用户/系统 profile。~/.local/bin 排最前：里面
           # 有 dsh / hermes 两个指向本代包的软链，必须先于系统 profile 里那份
