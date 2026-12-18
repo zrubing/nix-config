@@ -229,19 +229,14 @@ writeShellApplication {
         # 组里没有可用成员时，url-test 会把请求固定在一个不可用的成员上，
         # 导致按地区分流的站点全部超时。用 fallback：按顺序取第一个健康成员；
         # 成员由组里已有的 filter 正则从剩余 proxies 算出，不写死名字，
-        # 避免配置变更后出现悬空成员。
+        # 避免配置变更后出现悬空成员。美国组只放美国节点，不混入其他地区，
+        # 保证固定走美国的服务不会漂移。
         | ($groups | map(select(.name == "美国")) | .[0]) as $us
-        | ($groups | map(select(.name == "香港")) | .[0]) as $hk
         | (if $us == null then []
            else
              [ $all[] | select(is_local | not) | .name
                | select(test($us.filter // "^$")) ]
            end) as $usnames
-        | (if $hk == null then []
-           else
-             [ $all[] | select(is_local | not) | .name
-               | select(test($hk.filter // "^$")) ]
-           end) as $hknames
         | ."proxy-groups" = ($groups | map(
             if has("proxies") then
               .proxies = [.proxies[] | select(. as $n | ($dropped | index($n) | not))]
@@ -250,7 +245,7 @@ writeShellApplication {
             | if .name == "美国" and ($usnames | length) > 0 then
                 .type = "fallback"
                 | del(."include-all", .filter, ."exclude-type")
-                | .proxies = ($usnames + $hknames)
+                | .proxies = $usnames
               else . end))
       ' "$workdir/mobile.json" > "$workdir/mobile.final.json"
 

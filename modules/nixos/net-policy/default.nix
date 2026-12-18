@@ -491,15 +491,8 @@ in
           target = "国内";
         }
 
-        # 指定出口。
-        #
-        # 这里不能写 youtube.com：domain_suffix 会抢在下面的 geosite-youtube 之前
-        # 命中，YouTube 组（selector）从此收不到任何主域名流量。实测删之前
-        # www.youtube.com / youtube.com / m.youtube.com 全走“美国”，只有 youtu.be
-        # 能落到 geosite-youtube。把某站固定到某出口前先确认它没有专属 rule-set，
-        # 否则就是用一条宽规则覆盖掉一整组。
-        #
-        # 公开服务域名可以直接写在 nix 里；自有域名走 token。
+        # 指定出口。Google/YouTube/OpenAI 走下面的专属 rule-set 固定美国；其他站点
+        # 先确认没有专属 rule-set，避免宽规则把整组覆盖掉。
         {
           match = "domain-suffix";
           value = [
@@ -536,13 +529,19 @@ in
           match = "rule-set";
           set = "youtube";
           kind = "domain";
-          target = "YouTube";
+          target = "美国";
         }
         {
           match = "rule-set";
           set = "google";
           kind = "domain";
-          target = "Google";
+          target = "美国";
+        }
+        {
+          match = "rule-set";
+          set = "openai";
+          kind = "domain";
+          target = "美国";
         }
         {
           match = "rule-set";
@@ -606,7 +605,7 @@ in
           match = "rule-set";
           set = "google";
           kind = "ip";
-          target = "Google";
+          target = "美国";
         }
         {
           match = "rule-set";
