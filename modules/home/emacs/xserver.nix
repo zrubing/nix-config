@@ -37,6 +37,11 @@ in
     # XMODIFIERS=@im=none 是 Xlib 层面的“没有输入法”，只想给 daemon 设：其它
     # 程序的 fcitx 不受影响。直接在 shell 里另起的 emacs 仍会用会话里的
     # @im=fcitx。
-    systemd.user.services.emacs.Service.Environment = [ "XMODIFIERS=@im=none" ];
+    # 只有启用 GNU Emacs daemon 时才写这个 override；否则 services.emacs.enable=false
+    # 时仍会生成一个只有 Environment、没有 ExecStart 的坏 emacs.service，卡死
+    # Home Manager 激活（systemd 报 bad-setting，switch 返回 status 4）。
+    systemd.user.services.emacs = mkIf (config.${namespace}.editor.runtime == "gnu") {
+      Service.Environment = [ "XMODIFIERS=@im=none" ];
+    };
   };
 }
