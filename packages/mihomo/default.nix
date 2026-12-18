@@ -7,16 +7,16 @@
 }:
 
 let
-  version = "1.19.34";
+  version = "1.19.35";
 
   binaries = {
     x86_64-linux = {
       artifact = "mihomo-linux-amd64-v${version}.gz";
-      hash = "sha256-Ij+rh35Xlc54C6OZAuXwsRE8ElauJEpxYPEWXgF+nMw=";
+      hash = "sha256-EjC6M/d/naOnlYOk66rPEsT7YYhKTp8XjpbO0/aF9yo=";
     };
     aarch64-linux = {
       artifact = "mihomo-linux-arm64-v${version}.gz";
-      hash = "sha256-2q94piQKKCzf11vL+Y/jIfa9UnZcwp5580QZEZjwtQ8=";
+      hash = "sha256-yQXlsmm+YxwLAzXqI+Jmk9Fo8B/8a+3NgY9uf6hvz5Q=";
     };
   };
 

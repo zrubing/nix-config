@@ -402,8 +402,8 @@ in
     miho = {
       enable = true;
       # 2026-12-17 试运行 concord（Rust 内核，同一份渲染配置）；
-      # 有问题把 core 改回 "mihomo" 或删掉本行再 rebuild。
-      core = "concord";
+      # 2026-12-18 体感卡顿，切回 mihomo。
+      core = "mihomo";
       # build 节点共用配置（zen14 与 nova13 同源，避免两份漂移）。
       extraConfig = import ../../../modules/nixos/miho/build-node-extra-config.nix;
     };

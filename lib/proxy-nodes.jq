@@ -44,6 +44,56 @@ def require($f):
   else error("proxy-nodes: 节点 \(.name // "?") 缺少字段 \($f)")
   end;
 
+# 节点对外拨号用到的地址：主入口 server，加上 xhttp 上下行分离时下行连接的
+# server/address。后者如果不进直连表，fake-ip-filter / directDomains 就会漏掉
+# 下行域名，只能靠密文地址表手工补。
+def node_servers:
+  (.xhttpOpts // {}) as $x
+  | [
+      (.server // empty),
+      (($x["download-settings"] // {}) | .server // empty),
+      (($x.downloadSettings // {}) | .address // empty),
+      ((($x.extra // {}) | .downloadSettings // {}) | .address // empty)
+    ]
+  | map(select(type == "string" and length > 0));
+
+# mihomo v1.19.34 adapter/outbound/vless.go 的 XHTTPOptions / XHTTPReuseSettings /
+# XHTTPDownloadSettings 的 proxy tag。mihomo 的 structure 解码器对未知字段是
+# 静默忽略，所以这里必须显式白名单：字段名写成 Xray 的 camelCase（xmux /
+# downloadSettings / maxConcurrency）不会报错，只会让选项静默失效。
+def mihomo_xhttp_keys:
+  [ "path", "host", "mode", "headers", "no-grpc-header",
+    "x-padding-bytes", "x-padding-obfs-mode", "x-padding-key",
+    "x-padding-header", "x-padding-placement", "x-padding-method",
+    "uplink-http-method", "session-placement", "session-key",
+    "session-table", "session-length", "seq-placement", "seq-key",
+    "uplink-data-placement", "uplink-data-key", "uplink-chunk-size",
+    "sc-max-each-post-bytes", "sc-min-posts-interval-ms",
+    "reuse-settings", "download-settings" ];
+
+def mihomo_reuse_keys:
+  [ "max-concurrency", "max-connections", "c-max-reuse-times",
+    "h-max-request-times", "h-max-reusable-secs", "h-keep-alive-period" ];
+
+def mihomo_download_keys:
+  [ "path", "host", "headers", "reuse-settings",
+    "server", "port", "tls", "alpn", "ech-opts", "shadow-tls-opts",
+    "restls-opts", "jls-opts", "reality-opts", "skip-cert-verify",
+    "name-cert-verify", "fingerprint", "certificate", "private-key",
+    "servername", "client-fingerprint" ];
+
+def reject_unknown_keys($name; $field; $allowed):
+  if type != "object" then
+    error("proxy-nodes: \($name) 的 \($field) 不是对象")
+  else
+    (keys_unsorted - $allowed) as $bad
+    | if ($bad | length) > 0 then
+        error("proxy-nodes: \($name) 的 \($field) 含 mihomo 1.19.34 不认识的字段 \($bad | join(", "))（是否是 Xray 方言的 camelCase/extra？mihomo 会静默忽略）")
+      else
+        .
+      end
+  end;
+
 def sib_outbound:
   if .kind == "hysteria2" then
     require("server") | require("hopPorts") | require("password") | require("sni")
@@ -140,6 +190,31 @@ def miho_proxy:
     | with_entries(select(.value != null))
   elif .kind == "vless-xhttp" then
     require("port") | require("uuid") | require("xhttpOpts")
+    | . as $node
+    | .name as $n
+    | .xhttpOpts as $x
+    | ($x | reject_unknown_keys($n; "xhttpOpts"; mihomo_xhttp_keys)) as $_checked_top
+    | if ($x.mode // "") != "stream-up" then
+        error("proxy-nodes: \($n) 的 xhttpOpts.mode 必须是 \"stream-up\"（服务端锁定 stream-up；mihomo 缺省/auto 会落到 packet-up，被 nginx grpc_pass 拒绝）")
+      else
+        $node
+      end
+    | if ($x["reuse-settings"]? != null) then
+        (($x["reuse-settings"] | reject_unknown_keys($n; "xhttpOpts.reuse-settings"; mihomo_reuse_keys)) as $_checked_reuse | $node)
+      else
+        $node
+      end
+    | if ($x["download-settings"]? != null) then
+        (($x["download-settings"] as $d
+          | ($d | reject_unknown_keys($n; "xhttpOpts.download-settings"; mihomo_download_keys)) as $_checked_download
+          | if ($d["reuse-settings"]? != null) then
+              (($d["reuse-settings"] | reject_unknown_keys($n; "xhttpOpts.download-settings.reuse-settings"; mihomo_reuse_keys)) as $_checked_download_reuse | $node)
+            else
+              $node
+            end) as $_checked_download_all | $node)
+      else
+        $node
+      end
     | {
         name: .name,
         type: "vless",
@@ -187,7 +262,7 @@ def miho_proxy:
     # 字段（本机 127.0.0.1），自然不会进表。
     addresses: (
       ($addr[0] // {}) as $a
-      | ($nodes | map(.server // empty) | map(select(type == "string"))) as $servers
+      | ($nodes | map(node_servers) | add // []) as $servers
       | $a
       | .directCidrs = (((($a.directCidrs) // []) + [ $servers[] | select(loopback | not) | select(ip_literal) | cidr ]) | unique)
       | .directDomains = (((($a.directDomains) // []) + [ $servers[] | select(loopback | not) | select(ip_literal | not) ]) | unique)

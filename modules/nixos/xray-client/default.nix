@@ -149,11 +149,21 @@ let
       --argjson v6 "$v6flag" \
       --arg v6addr "$v6addr" \
       --argjson v6port ${toString cfg.v6Fallback.port} '
+      def markStream:
+        .sockopt = ((.sockopt // {}) + { mark: $mark });
+
+      # xhttp 的下载腿可以在 xhttpSettings.downloadSettings（直接字段）或
+      # xhttpSettings.extra.downloadSettings（Xray 会把 extra 展开并覆盖
+      # xhttpSettings 的其余字段）里；两处都必须带 mark，否则下载连接没有
+      # fwmark 0x66，会落进 mihomo TUN 的 table 2022 而不是 main。
       def withSockopt:
         .streamSettings = (.streamSettings // {})
-        | .streamSettings.sockopt = ((.streamSettings.sockopt // {}) + { mark: $mark })
-        | if .streamSettings.xhttpSettings?.downloadSettings? then
-            .streamSettings.xhttpSettings.downloadSettings.sockopt = ((.streamSettings.xhttpSettings.downloadSettings.sockopt // {}) + { mark: $mark })
+        | .streamSettings |= markStream
+        | if .streamSettings.xhttpSettings? then
+            .streamSettings.xhttpSettings |= (
+              (if .downloadSettings? then .downloadSettings |= markStream else . end)
+              | (if .extra?.downloadSettings? then .extra.downloadSettings |= markStream else . end)
+            )
           else
             .
           end;
@@ -175,10 +185,24 @@ let
             { tag: "socks-v6", listen: "127.0.0.1", port: $v6port,
               protocol: "socks", settings: { auth: "noauth", udp: true } }
           ])
+          # v6 冗余腿只换主出站地址不够：如果保留 xhttp 的上下行分离，
+          # downloadSettings 仍指向原地址（可能是 v4 直连或双栈域名），这条腿
+          # 的下行仍会走 v4。v6 腿按单连接渲染（去掉两处 downloadSettings），
+          # 让上下行都经主出站地址的 IPv6 字面量。
           | .outbounds = ((.outbounds // []) + [
               (.outbounds[] | select(.tag == "proxy")
                 | .tag = "proxy-v6"
-                | .settings.vnext[0].address = $v6addr)
+                | .settings.vnext[0].address = $v6addr
+                | if .streamSettings.xhttpSettings? then
+                    .streamSettings.xhttpSettings |= (
+                      (if has("downloadSettings") then del(.downloadSettings) else . end)
+                      | (if (.extra? // {}) | has("downloadSettings")
+                         then .extra |= del(.downloadSettings)
+                         else . end)
+                    )
+                  else
+                    .
+                  end)
             ])
           | .routing.rules = ([
               { type: "field", inboundTag: ["socks-v6"], outboundTag: "proxy-v6" }
