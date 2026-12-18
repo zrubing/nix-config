@@ -15,6 +15,8 @@ in
     Include ${lib.replaceStrings [ "$\{XDG_RUNTIME_DIR}" ] [ "/run/user/1000" ] config.age.secrets."ssh/topsap-config".path}
     Include ${lib.replaceStrings [ "$\{XDG_RUNTIME_DIR}" ] [ "/run/user/1000" ] config.age.secrets."ssh/work-config".path}
     Include ${lib.replaceStrings [ "$\{XDG_RUNTIME_DIR}" ] [ "/run/user/1000" ] config.age.secrets."ssh/default-config".path}
+    # Local-only overrides; kept outside the repo so host entries never enter the store.
+    Include ${config.home.homeDirectory}/.ssh/config.local
 
     Host *
       ForwardAgent no
