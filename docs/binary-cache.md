@@ -73,6 +73,20 @@ nix build --no-link --print-out-paths .#pkg-a .#pkg-b \
 缓存里查不到依赖的 narinfo，但它们本来就在 `cache.nixos.org`，所以不影响替代。
 重复推送是幂等的，会直接打印 `Nothing to push - all store paths are already on Cachix.`。
 
+### 内核产物
+
+内核编译耗时长，升级或切到新派生后单独推送，其他机器用同一套 flake 输入即可直接替代：
+
+```bash
+cd ~/nix-config
+# 先 nixos-rebuild build/switch 保证内核已构建，再推送（默认当前主机，可传主机名）
+./scripts/push-kernel-cache.sh zen14
+```
+
+只推 `boot.kernelPackages.kernel` 的 `out`（26 MiB）和 `modules`（147 MiB）两个输出，约 173 MiB。
+不推 `dev`（2.9 GiB，其他机器启动不需要），也不要用 `nix-fast-build --push-build-closure`
+（会把 `linux-src-patched` 1.8 GiB 等本地构建的中间派生一起推上去）。
+
 ## 5. 验证
 
 ```bash
