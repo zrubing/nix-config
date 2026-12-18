@@ -23,17 +23,20 @@
  *
  * ## 同步 thread 对话契约
  *
- *   - 首轮：`ctx.subagents.startActivation({ delivery: 'caller' })`，`await`
- *     activation.result，把顾问最后一条 assistant 文本作为 tool result 返回，连同
- *     thread id（子级 name）。不产生延迟 completion notice。首轮 prompt 带顾问侧
+ *   - 首轮：`ctx.subagents.startActivation({ delivery: 'caller' })`，按激活返回的
+ *     messageId 订阅子会话 `session/event`，精确取「包含这条 user/message 的那一轮」
+ *     的 assistant 文本作为 tool result，连同 thread id（子级 name）。activation.result
+ *     只用于结算与错误映射，不拿它或 subagent/end 的 lastAssistantMessage 当答复——
+ *     work-sync 等插件可能在同一次 activation 里往子会话再排一轮，最后一条消息会
+ *     变成进度同步而覆盖本轮答复。不产生延迟 completion notice。首轮 prompt 带顾问侧
  *     对话 framing（当前判断 + 需要父确认的 1–3 个问题/证据，不一次写完整报告）。
  *   - 续聊：工具参数 `thread` 经 `ctx.subagents.resolveName` 解析成子 Session id，
  *     `ctx.subagents.sendMessage` 唤醒/恢复同一子会话，等 `subagent/end` 生命周期
- *     事件（按 info.id 匹配）拿本轮 stopReason 与 lastAssistantMessage，再作为
- *     tool result 返回。父模型在同一 turn 内就能连续追问；续轮只发 delta，顾问
- *     保留 thread 历史。sendMessage 会同时按 parent delivery 往父 inbox 注入一条
- *     `subagent-settled` 完成通知（与 tool result 重复），插件在 `subagent/end`
- *     时只移除指向本子级的那条 pending notice。
+ *     事件（按 info.id 匹配）确认本轮结算，同样按 sendMessage 返回的 messageId 从
+ *     `session/event` 精确捕获答复，再作为 tool result 返回。父模型在同一 turn 内
+ *     就能连续追问；续轮只发 delta，顾问保留 thread 历史。sendMessage 会同时按
+ *     parent delivery 往父 inbox 注入一条 `subagent-settled` 完成通知（与 tool
+ *     result 重复），插件在 `subagent/end` 时只移除指向本子级的那条 pending notice。
  *   - 默认只挂一个工具名（如 `ask`）：不带 thread 开新 thread，带 thread 续同一
  *     thread；不要把「开始」和「继续」拆成两个上下文不同的工具。
  *   - 子会话是普通的 local continuable subagent：持久化 + sessionQuery 在时，结算后
@@ -226,6 +229,183 @@ function extractText(blocks) {
 }
 
 /**
+ * 把子会话 `turn/end` 的 reason 映射成与 subagent 结果一致的终止原因。
+ * @param reason - `turn/end.data.reason`。
+ * @returns `completed` / `max-tokens` / `aborted` / `error` / `refusal`。
+ */
+function stopReasonOf(reason) {
+  switch (reason?.kind) {
+    case 'completed':
+      return 'completed'
+    case 'max-tokens':
+      return 'max-tokens'
+    case 'aborted':
+    case 'interrupted':
+      return 'aborted'
+    case 'error':
+      return 'error'
+    case 'blocked':
+      return 'refusal'
+    default:
+      return 'error'
+  }
+}
+
+/**
+ * 从 `turn/end.reason` 提取与上游 subagent 结算一致的诊断文本。
+ * @param reason - `turn/end.data.reason`。
+ * @returns 诊断文本或 undefined。
+ */
+function diagnosticOf(reason) {
+  if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') {
+    return 'The user stopped this subagent.'
+  }
+  if (reason?.kind !== 'error' || reason.error === null || typeof reason.error !== 'object') {
+    return undefined
+  }
+  const code = typeof reason.error.code === 'string' ? reason.error.code : 'UNKNOWN'
+  const status = typeof reason.error.status === 'number' ? `; HTTP status: ${reason.error.status}` : ''
+  return `Subagent failure (code: ${code}${status})`
+}
+
+/**
+ * 精确捕获本次调用注入消息的那一轮答复。
+ *
+ * 不能依赖 `activation.result.output` 或 `subagent/end.lastAssistantMessage`：
+ * 它们取的是整个 activation 的最后一条助手消息。work-sync 等插件可能在子会话
+ * 正在处理本轮时把一条进度同步消息排进 next-turn，子会话完成本轮后立刻再开一轮，
+ * 终态输出就变成了同步答复，真正的本轮答复被覆盖。
+ *
+ * 这里在调用前就订阅全局 `session/event`（先缓冲区事件，绑定 messageId 后按序号
+ * 处理），只认 `user/message.data.id === 本次 messageId` 的那一轮，收集该轮最后的
+ * 非空 `assistant/message`，并在该轮 `turn/end` 时结算。
+ * @param ctx - 插件上下文。
+ * @param signal - 工具调用取消信号。
+ * @returns `{ promise, bind, dispose }`；`bind(sessionId, messageId)` 绑定目标子会话与本次消息 id。
+ */
+function createReplyWatcher(ctx, signal) {
+  let target
+  let disposed = false
+  let settled = false
+  const buffered = []
+  let currentTurn
+  let targetTurn
+  let matched = false
+  let output = []
+
+  let resolveReply
+  let rejectReply
+  const promise = new Promise((resolve, reject) => {
+    resolveReply = resolve
+    rejectReply = reject
+  })
+  // 调用方可能在等待 activation 清理前就遇到异常/取消；先挂上处理器避免未处理拒绝。
+  promise.catch(() => {})
+
+  const settle = (outcome) => {
+    if (settled) return
+    settled = true
+    dispose()
+    resolveReply(outcome)
+  }
+
+  const fail = (error) => {
+    if (settled) return
+    settled = true
+    dispose()
+    rejectReply(error)
+  }
+
+  const processEvent = (sessionId, event) => {
+    if (settled || disposed || target === undefined || sessionId !== target.sessionId) return
+    if (!event || typeof event !== 'object') return
+    if (event.type === 'turn/start') {
+      currentTurn = event.data?.turn
+      return
+    }
+    if (!matched) {
+      if (event.type !== 'user/message' || event.data?.id !== target.messageId) return
+      matched = true
+      targetTurn = currentTurn
+      return
+    }
+    if (event.type === 'assistant/message' && (targetTurn === undefined || currentTurn === targetTurn)) {
+      const blocks = event.data?.message?.content
+      if (Array.isArray(blocks) && blocks.length > 0) output = blocks
+      return
+    }
+    if (event.type === 'turn/end' && (targetTurn === undefined || event.data?.turn === targetTurn)) {
+      const reason = event.data?.reason
+      settle({
+        stopReason: stopReasonOf(reason),
+        output,
+        diagnostic: diagnosticOf(reason),
+      })
+    }
+  }
+
+  const sessionIdOf = (session) => {
+    if (typeof session?.id === 'string') return session.id
+    if (typeof session?.header?.id === 'string') return session.header.id
+    return undefined
+  }
+
+  const onAbort = () => {
+    fail(signal.reason)
+  }
+
+  const off = ctx.on(
+    'session/event',
+    (session, event) => {
+      if (disposed || settled) return
+      const sessionId = sessionIdOf(session)
+      if (typeof sessionId !== 'string') return
+      if (target === undefined) {
+        if (
+          event?.type === 'turn/start'
+          || event?.type === 'turn/end'
+          || event?.type === 'user/message'
+          || event?.type === 'assistant/message'
+        ) {
+          buffered.push({ sessionId, event })
+        }
+        return
+      }
+      processEvent(sessionId, event)
+    },
+    { global: true },
+  )
+
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    signal.removeEventListener('abort', onAbort)
+    try {
+      off?.()
+    } catch {
+      // 监听器释放失败不影响已结算的答复。
+    }
+  }
+
+  signal.addEventListener('abort', onAbort, { once: true })
+  if (signal.aborted) onAbort()
+
+  return {
+    promise,
+    bind(sessionId, messageId) {
+      if (disposed || settled) return
+      target = { sessionId, messageId }
+      const pending = buffered.splice(0)
+      for (const entry of pending) {
+        if (settled || disposed) break
+        if (entry.sessionId === sessionId) processEvent(sessionId, entry.event)
+      }
+    },
+    dispose,
+  }
+}
+
+/**
  * 把一轮结算结果收敛成模型可见答复；非 completed 或空答复转成工具错误。
  * @param toolName - 当前工具名，用于错误前缀。
  * @param thread - thread id。
@@ -296,22 +476,28 @@ function dropSettlementNotice(parent, targetId) {
 }
 
 /**
- * 继续同一 thread：先挂 subagent/end 监听（按子 Session id 过滤），再 sendMessage
- * 唤醒/冷恢复子会话，等本轮结算。取消时中断子级并立即拒绝，避免父 turn 悬挂。
+ * 继续同一 thread：先挂 subagent/end 监听（按子 Session id 过滤）与本轮 messageId
+ * 的答复捕获，再 sendMessage 唤醒/冷恢复子会话，等本轮答复与 activation 结算。
+ * 取消时中断子级并立即拒绝，避免父 turn 悬挂。
  * @param ctx - 插件上下文。
  * @param parent - 调用工具的主 agent。
  * @param targetId - 解析后的子 Session id。
  * @param prompt - 本轮消息内容块。
  * @param signal - 工具调用取消信号。
- * @returns 本轮 `subagent/end` 事件负载。
+ * @param toolName - 当前工具名，用于错误前缀。
+ * @returns 本轮答复（stopReason/output/diagnostic）与 `subagent/end` 负载。
  */
-function continueThread(ctx, parent, targetId, prompt, signal) {
+function continueThread(ctx, parent, targetId, prompt, signal, toolName) {
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
     let settled = false
-    let off = () => {}
+    let offEnd = () => {}
+    const watcher = createReplyWatcher(ctx, signal)
+    let reply
+    let ended
     const cleanup = () => {
-      off()
+      offEnd()
+      watcher.dispose()
       signal.removeEventListener('abort', onAbort)
     }
     const fail = (error) => {
@@ -320,6 +506,16 @@ function continueThread(ctx, parent, targetId, prompt, signal) {
       cleanup()
       reject(error)
     }
+    const maybeResolve = () => {
+      if (settled || reply === undefined || ended === undefined) return
+      settled = true
+      cleanup()
+      resolve({ ...reply, ended })
+    }
+    watcher.promise.then((captured) => {
+      reply = captured
+      maybeResolve()
+    }, fail)
     const onAbort = () => {
       if (settled) return
       settled = true
@@ -335,11 +531,10 @@ function continueThread(ctx, parent, targetId, prompt, signal) {
       if (settled) return
       if (!info || typeof info !== 'object' || String(info.id) !== String(targetId)) return
       dropSettlementNotice(parent, targetId)
-      settled = true
-      cleanup()
-      resolve(info)
+      ended = info
+      maybeResolve()
     }
-    off = ctx.on('subagent/end', onEnd)
+    offEnd = ctx.on('subagent/end', onEnd)
     signal.addEventListener('abort', onAbort, { once: true })
     if (signal.aborted) {
       onAbort()
@@ -352,7 +547,14 @@ function continueThread(ctx, parent, targetId, prompt, signal) {
       fail(error)
       return
     }
-    Promise.resolve(pending).catch(fail)
+    Promise.resolve(pending).then((messageId) => {
+      if (settled) return
+      if (typeof messageId !== 'string' || messageId.length === 0) {
+        fail(new Error(`${toolName}: subagent sendMessage did not return a message id`))
+        return
+      }
+      watcher.bind(targetId, messageId)
+    }, fail)
   })
 }
 
@@ -454,28 +656,41 @@ export function apply(ctx, config) {
             throw new ToolArgsError(['mode is required when starting a new thread'])
           }
           const maxDepth = ctx.subagents.resolveMaxDepth(config.maxDepth)
-          const activation = await ctx.subagents.startActivation({
-            provider: config.provider,
-            label: labelFor(args),
-            prompt,
-            parent,
-            ...(config.agentPreset === undefined ? {} : { agentPreset: config.agentPreset }),
-            ...(config.agentOptions === undefined ? {} : { agentOptions: config.agentOptions }),
-            ...(maxDepth === undefined ? {} : { maxDepth }),
-            signal: exec.signal,
-            delivery: 'caller',
-          })
-          const result = await awaitActivation(activation, exec.signal)
-          return {
-            thread: activation.name,
-            reply: finalReply(toolName, activation.name, result.stopReason, result.output, result.diagnostic),
+          const watcher = createReplyWatcher(ctx, exec.signal)
+          try {
+            const activation = await ctx.subagents.startActivation({
+              provider: config.provider,
+              label: labelFor(args),
+              prompt,
+              parent,
+              ...(config.agentPreset === undefined ? {} : { agentPreset: config.agentPreset }),
+              ...(config.agentOptions === undefined ? {} : { agentOptions: config.agentOptions }),
+              ...(maxDepth === undefined ? {} : { maxDepth }),
+              signal: exec.signal,
+              delivery: 'caller',
+            })
+            if (typeof activation.messageId !== 'string' || activation.messageId.length === 0) {
+              await Promise.resolve(activation.dispose()).catch(() => {})
+              throw new Error(`${toolName}: subagent provider "${config.provider}" did not return a message id`)
+            }
+            watcher.bind(activation.childId, activation.messageId)
+            const [captured] = await Promise.all([
+              watcher.promise,
+              awaitActivation(activation, exec.signal),
+            ])
+            return {
+              thread: activation.name,
+              reply: finalReply(toolName, activation.name, captured.stopReason, captured.output, captured.diagnostic),
+            }
+          } finally {
+            watcher.dispose()
           }
         }
         const targetId = await ctx.subagents.resolveName(parent, thread, exec.signal)
-        const ended = await continueThread(ctx, parent, targetId, prompt, exec.signal)
+        const ended = await continueThread(ctx, parent, targetId, prompt, exec.signal, toolName)
         return {
           thread,
-          reply: finalReply(toolName, thread, ended.stopReason, ended.lastAssistantMessage, undefined),
+          reply: finalReply(toolName, thread, ended.stopReason, ended.output, ended.diagnostic),
         }
       },
     })

@@ -148,9 +148,10 @@
 # 而是两种不同的首轮上下文来源；两个工具并存会让模型新建第二个子会话而不是续聊。
 # fork 只是创建时的历史种子，续聊统一靠同一 thread。
 #
-# 工具是同步 thread：首轮 `delivery: 'caller'` 等 activation.result 返回
-# `{ thread, reply }`（不产生延迟 completion notice）；续聊传 `thread`，插件
-# resolveName + sendMessage 冷恢复同一子会话，等 `subagent/end` 拿本轮答复。
+# 工具是同步 thread：首轮 `delivery: 'caller'` 按 messageId 从子会话 session/event
+# 捕获本轮答复返回 `{ thread, reply }`（activation.result 只用于结算，不产生延迟
+# completion notice）；续聊传 `thread`，插件 resolveName + sendMessage 冷恢复同一
+# 子会话，同样按 messageId 捕获本轮答复，subagent/end 只确认结算。
 # 顾问侧 prompt 以「多轮对话中的一轮」framing，父侧 guidance 要求核验/回应/
 # 追问；用户要求讨论或高影响决策时至少同 thread 再追问一轮再收敛。
 #

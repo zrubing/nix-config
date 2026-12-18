@@ -27,10 +27,10 @@ conversation's context.
 | 方面 | 行为 |
 |---|---|
 | 单入口 | 默认只挂 `ask`：不传 `thread` 开新 thread，传 `thread` 续同一 thread；不再同时挂 `discuss` |
-| 首轮启动 | `ctx.subagents.startActivation({ provider, label, prompt, parent, agentPreset?, agentOptions?, maxDepth?, signal, delivery: 'caller' })`，`await activation.result` |
+| 首轮启动 | `ctx.subagents.startActivation({ provider, label, prompt, parent, agentPreset?, agentOptions?, maxDepth?, signal, delivery: 'caller' })`；按返回的 `messageId` 订阅子会话 `session/event` 捕获该轮答复，`activation.result` 只用于结算/失败映射 |
 | 首轮 prompt | `CONVERSATION_FRAMING` + `Consultation mode: <mode>` + `MODE_FRAMING[mode]` + `question`（可选 `evidence`） |
 | 首轮返回 | `{ thread: activation.name, reply }`；不产生延迟 completion notice；`presentationMeta` 为 `{ kind: 'activation', name }`；文本后缀提示用同一 thread 继续对话 |
-| 续聊 | 参数 `thread` 经 `ctx.subagents.resolveName` 解析成子 Session id，`ctx.subagents.sendMessage` 唤醒/冷恢复同一子会话；等匹配 `info.id` 的 `subagent/end` 取本轮 `lastAssistantMessage` 作为 `reply` |
+| 续聊 | 参数 `thread` 经 `ctx.subagents.resolveName` 解析成子 Session id，`ctx.subagents.sendMessage` 唤醒/冷恢复同一子会话；按 `sendMessage` 返回的 `messageId` 从 `session/event` 精确取该轮 `assistant/message` 作为 `reply`，`subagent/end` 只确认结算 |
 | 重复通知清理 | `sendMessage` 按 parent delivery 还会向父 inbox 注入本子级 `subagent-settled` 完成通知；工具在 `subagent/end` 时从 `agent.inbox` 移除该精确子级的 pending notice，避免同一答复进入父上下文两次 |
 | 续轮 prompt | `FOLLOW_UP_FRAMING` + 本轮 `question`（可选新 `evidence`）；仅显式传 `mode` 时才补 mode framing |
 | 子会话历史 | 子级自己的 `spawn` 会话持久化；核心依赖 `sendMessage` 的 cold resume（需要 persistence + sessionQuery），保留子级自己的历史、preset 与模型选择 |
@@ -105,7 +105,7 @@ conversation's context.
 
 ## 测试
 
-`test.mjs` 用假 ctx 驱动 `apply()`，不起 dsh、不读写 `$DSH_HOME`，覆盖十条不变量（description/guidance 归属与多轮对话措辞、spawn 与 fork 的措辞差异、深度提示方向、首轮 caller delivery 与 conversation/mode framing、`{thread, reply}` 返回、续聊 resolveName+sendMessage+匹配 `subagent/end` 及 follow-up framing、参数校验、失败映射、取消路径、非可继续后端拒绝与提供方后到/移除，以及直接用上游 `resolveChildDepth` 钉住 `maxDepth 0/1` 的方向）。
+`test.mjs` 用假 ctx 驱动 `apply()`，不起 dsh、不读写 `$DSH_HOME`，覆盖十一条不变量（description/guidance 归属与多轮对话措辞、spawn 与 fork 的措辞差异、深度提示方向、首轮 caller delivery 与 conversation/mode framing、`{thread, reply}` 返回、续聊 resolveName+sendMessage+按 messageId 捕获 `session/event` 及 follow-up framing、参数校验、失败映射、取消路径、非可继续后端拒绝与提供方后到/移除、work-sync 额外回合不污染本轮答复，以及直接用上游 `resolveChildDepth` 钉住 `maxDepth 0/1` 的方向）。
 
 需要 `@deepseek-ai/*` 可解析，所以不在源码树里裸跑（同目录没有 `node_modules`）：
 

@@ -1,5 +1,5 @@
 /**
- * 回归测试：dsh-tool-consult 的十条不变量。
+ * 回归测试：dsh-tool-consult 的十一条不变量。
  *
  * ## 测什么（每条都对应一个会静默失真的假设）
  *
@@ -9,13 +9,15 @@
  *   2. spawn / fork 的措辞不同：子级看不到会话时要求重述，看得到时要求别重述，
  *      并说明后续父级轮次不会自动同步。
  *   3. `maxDepth` 的语义方向：值是 1 才允许根委派（0 会连根一起禁掉）。
- *   4. 首轮 execute 同步等待 activation.result，把顾问回复作为 `{ thread, reply }`
- *      返回；请求走 `delivery: 'caller'`，并把 provider / agentPreset / agentOptions /
+ *   4. 首轮 execute 同步等待匹配 messageId 的 session/event 本轮答复，把顾问回复作为
+ *      `{ thread, reply }` 返回（不采信 activation.result 的最后一条消息）；请求走
+ *      `delivery: 'caller'`，并把 provider / agentPreset / agentOptions /
  *      maxDepth / signal 原样转发，多轮对话 framing + mode framing + evidence 组进提示词。
  *   5. 续聊 execute 用 `thread` 经 resolveName + sendMessage 唤醒同一子会话，等匹配
- *      id 的 `subagent/end`（忽略无关 id），不创建新 activation，并把本轮
- *      lastAssistantMessage 作为 reply 返回；续轮带 follow-up 对话提醒、无 mode 时不补
- *      framing，并移除 sendMessage 注入的本子级 subagent-settled 重复通知。
+ *      id 的 `subagent/end`（忽略无关 id），不创建新 activation，并按 sendMessage 的
+ *      messageId 从 session/event 捕获本轮 assistant/message 作为 reply（忽略
+ *      lastAssistantMessage 与 work-sync 额外回合）；续轮带 follow-up 对话提醒、
+ *      无 mode 时不补 framing，并移除 sendMessage 注入的本子级 subagent-settled 重复通知。
  *   6. 参数校验：新 thread 必须带 mode；`thread` 为空白时拒绝（ToolArgsError）。
  *   7. 结算失败映射：非 completed 带诊断转为错误；completed 但空答复也报错。
  *   8. 取消：首轮 abort 调用 activation.dispose；续聊 abort 调 interrupt 并立即拒绝。
@@ -24,6 +26,8 @@
  *  10. 上一条不是读文档得出的猜测：直接跑 `@deepseek-ai/dsh-subagent` 导出的
  *      `resolveChildDepth`，把「根 + 0 → DEPTH_EXCEEDED」「根 + 1 → 1」「子级 + 1 →
  *      DEPTH_EXCEEDED」钉成断言。上游改语义时这里先炸，而不是线上第一次提问才发现。
+ *  11. 首轮 activation 内若被 work-sync 等插件追加了下一轮，activation.result 的最后
+ *      一条助手消息成了同步答复，工具仍必须返回本次 messageId 所在那一轮的答复。
  *
  * ## 跑法
  *
@@ -79,10 +83,45 @@ function createCtx(options = {}) {
   const resolved = []
   const interrupts = []
   const listeners = new Map()
+  const listenerOptions = []
   const services = { provider }
+  let eventSeq = 0
 
-  const emit = (event, payload) => {
-    for (const handler of [...(listeners.get(event) ?? [])]) handler(payload)
+  const emit = (event, ...args) => {
+    for (const handler of [...(listeners.get(event) ?? [])]) handler(...args)
+  }
+  const emitSessionEvent = (sessionId, type, data) => {
+    eventSeq += 1
+    emit('session/event', { id: sessionId }, { type, seq: eventSeq, time: Date.now(), data })
+  }
+  /**
+   * 模拟子会话的一轮：turn/start → user/message(id) → assistant/message →
+   * turn/end。可指定 reason 与多轮编号，用来模拟 work-sync 等额外回合。
+   */
+  const emitTurn = (sessionId, messageId, turnOptions = {}) => {
+    const turn = turnOptions.turn ?? 1
+    emitSessionEvent(sessionId, 'turn/start', { turn })
+    emitSessionEvent(sessionId, 'user/message', {
+      role: 'user',
+      id: messageId,
+      content: turnOptions.userContent ?? [{ type: 'text', text: 'question' }],
+    })
+    if (turnOptions.reply !== undefined) {
+      const blocks = Array.isArray(turnOptions.reply)
+        ? turnOptions.reply
+        : [{ type: 'text', text: turnOptions.reply }]
+      if (blocks.length > 0) {
+        emitSessionEvent(sessionId, 'assistant/message', {
+          turn,
+          step: 1,
+          message: { role: 'assistant', content: blocks },
+        })
+      }
+    }
+    emitSessionEvent(sessionId, 'turn/end', {
+      turn,
+      reason: turnOptions.reason ?? { kind: 'completed' },
+    })
   }
 
   const ctx = {
@@ -121,6 +160,7 @@ function createCtx(options = {}) {
         const record = {
           name: `advisor-${sequence}`,
           childId: `child-${sequence}`,
+          messageId: `msg-child-${sequence}`,
           disposed: 0,
         }
         if (options.deferred === true) {
@@ -134,6 +174,28 @@ function createCtx(options = {}) {
             record.disposed += 1
             settle({ output: [], stopReason: 'aborted' })
           }
+        } else if (options.startScript !== undefined) {
+          let settle
+          let reject
+          record.result = new Promise((resolve, rejectFn) => {
+            settle = resolve
+            reject = rejectFn
+          })
+          record.resolveResult = (value) => settle(value)
+          record.rejectResult = (error) => reject(error)
+          record.dispose = async () => {
+            record.disposed += 1
+            settle({ output: [], stopReason: 'aborted' })
+          }
+          queueMicrotask(() => {
+            options.startScript(record, {
+              emitTurn,
+              emitSessionEvent,
+              emit,
+              resolveResult: record.resolveResult,
+              rejectResult: record.rejectResult,
+            })
+          })
         } else {
           record.result = Promise.resolve(
             options.activationResult ?? {
@@ -144,13 +206,19 @@ function createCtx(options = {}) {
           record.dispose = async () => {
             record.disposed += 1
           }
+          queueMicrotask(() => {
+            emitTurn(record.childId, record.messageId, {
+              turn: 1,
+              reply: options.activationReply ?? 'Use B.',
+            })
+          })
         }
         activationRecords.push(record)
         return record
       },
       async sendMessage(sender, targetId, content, sendOptions) {
         sent.push({ sender, targetId, content, options: sendOptions })
-        return 'msg-1'
+        return `msg-send-${sent.length}`
       },
       interrupt(targetId, authority) {
         interrupts.push({ targetId, authority })
@@ -160,16 +228,30 @@ function createCtx(options = {}) {
       const dispose = run()
       return typeof dispose === 'function' ? dispose : () => {}
     },
-    on(event, handler) {
+    on(event, handler, onOptions) {
       if (!listeners.has(event)) listeners.set(event, new Set())
       listeners.get(event).add(handler)
+      listenerOptions.push({ event, options: onOptions })
       return () => {
         listeners.get(event)?.delete(handler)
       }
     },
     logger: { info() {} },
   }
-  return { ctx, tools, contexts, activations, activationRecords, sent, resolved, interrupts, emit }
+  return {
+    ctx,
+    tools,
+    contexts,
+    activations,
+    activationRecords,
+    sent,
+    resolved,
+    interrupts,
+    emit,
+    emitSessionEvent,
+    emitTurn,
+    listenerOptions,
+  }
 }
 
 /** 默认配置：两个实例在 preset 里就是这么写的。 */
@@ -279,9 +361,14 @@ const callArgs = {
   assert.match(blocks[0].text, /thread advisor-1/)
   assert.match(blocks[0].text, /continue this conversation/, '结果后缀必须指向同一 thread 的后续对话')
   assert.deepEqual(definition.output.presentationMeta(callArgs, result), { kind: 'activation', name: 'advisor-1' })
+  assert.deepEqual(
+    harness.listenerOptions.find((entry) => entry.event === 'session/event')?.options,
+    { global: true },
+    '必须挂全局 session/event 监听，才能收到子会话自己的事件',
+  )
 }
 
-// 5. 续聊 execute：resolveName + sendMessage，等匹配 id 的 subagent/end，不新建 activation
+// 5. 续聊 execute：resolveName + sendMessage，按本次 messageId 捕获本轮答复，等匹配 id 的 subagent/end，不新建 activation
 {
   const harness = createCtx()
   apply(harness.ctx, { ...baseConfig })
@@ -327,6 +414,7 @@ const callArgs = {
 
   let finished = false
   pending.then(() => { finished = true }, () => { finished = true })
+  const messageId = 'msg-send-1'
   harness.emit('subagent/end', {
     id: 'someone-else',
     stopReason: 'completed',
@@ -334,10 +422,20 @@ const callArgs = {
   })
   await tick()
   assert.equal(finished, false, '不匹配 id 的 subagent/end 不能结束等待')
+  // 让另一会话的同名消息与本人会话的其它消息先到：都不能被当成这一轮的答复。
+  harness.emitTurn('someone-else', messageId, { turn: 1, reply: 'wrong session' })
+  harness.emitSessionEvent('advisor-1', 'assistant/message', {
+    turn: 1,
+    step: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'stray message' }] },
+  })
+  harness.emitTurn('advisor-1', messageId, { turn: 1, reply: 'Option C costs one migration.' })
+  // work-sync 在下一轮注入的同步答复不能覆盖本轮：终态 lastAssistantMessage 故意放它。
+  harness.emitTurn('advisor-1', 'msg-work-sync', { turn: 2, reply: '收到进度同步。' })
   harness.emit('subagent/end', {
     id: 'advisor-1',
     stopReason: 'completed',
-    lastAssistantMessage: [{ type: 'text', text: 'Option C costs one migration.' }],
+    lastAssistantMessage: [{ type: 'text', text: '收到进度同步。' }],
   })
   const result = await pending
   assert.deepEqual(result, { thread: 'advisor-1', reply: 'Option C costs one migration.' })
@@ -368,23 +466,47 @@ const callArgs = {
 // 7. 结算失败映射：非 completed 带诊断拒绝；completed 空答复也拒绝
 {
   const failing = createCtx({
-    activationResult: {
-      stopReason: 'max-tokens',
-      output: [{ type: 'text', text: 'partial answer' }],
-      diagnostic: 'token ceiling',
+    startScript(record, { emitTurn, resolveResult }) {
+      emitTurn(record.childId, record.messageId, {
+        turn: 1,
+        reply: 'partial answer',
+        reason: { kind: 'max-tokens' },
+      })
+      resolveResult({ stopReason: 'max-tokens', output: [{ type: 'text', text: 'partial answer' }] })
     },
   })
   apply(failing.ctx, { ...baseConfig })
   await assert.rejects(
     failing.tools.get('ask').execute(callArgs, { agent: ROOT_AGENT, signal: new AbortController().signal }),
-    /thread advisor-1 ended with max-tokens: token ceiling/,
+    /thread advisor-1 ended with max-tokens: partial answer/,
   )
 
-  const empty = createCtx({ activationResult: { stopReason: 'completed', output: [] } })
+  const empty = createCtx({
+    startScript(record, { emitTurn, resolveResult }) {
+      emitTurn(record.childId, record.messageId, { turn: 1 })
+      resolveResult({ stopReason: 'completed', output: [] })
+    },
+  })
   apply(empty.ctx, { ...baseConfig })
   await assert.rejects(
     empty.tools.get('ask').execute(callArgs, { agent: ROOT_AGENT, signal: new AbortController().signal }),
     /ended with no closing message/,
+  )
+
+  const errored = createCtx({
+    startScript(record, { emitTurn, resolveResult }) {
+      emitTurn(record.childId, record.messageId, {
+        turn: 1,
+        reply: 'provider failed',
+        reason: { kind: 'error', error: { code: 'UPSTREAM', status: 502 } },
+      })
+      resolveResult({ stopReason: 'error', output: [] })
+    },
+  })
+  apply(errored.ctx, { ...baseConfig })
+  await assert.rejects(
+    errored.tools.get('ask').execute(callArgs, { agent: ROOT_AGENT, signal: new AbortController().signal }),
+    /thread advisor-1 ended with error: Subagent failure \(code: UPSTREAM; HTTP status: 502\)/,
   )
 }
 
@@ -451,4 +573,31 @@ const callArgs = {
   assert.equal(resolveChildDepth(ROOT_AGENT, undefined), 1, '无上限时根创建 depth-1 子级')
 }
 
-console.log('dsh-tool-consult: 10/10 不变量通过')
+// 11. 首轮回包不被 work-sync 等额外回合污染：只认本次 messageId 所在那一轮
+{
+  const harness = createCtx({
+    startScript(record, { emitTurn, resolveResult }) {
+      emitTurn(record.childId, record.messageId, { turn: 1, reply: '## 当前判断\nUse B.' })
+      emitTurn(record.childId, 'msg-work-sync', {
+        turn: 2,
+        reply: '收到进度同步。目前没有新证据改变判断。',
+      })
+      resolveResult({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: '收到进度同步。目前没有新证据改变判断。' }],
+      })
+    },
+  })
+  apply(harness.ctx, { ...baseConfig })
+  const result = await harness.tools.get('ask').execute(callArgs, {
+    agent: ROOT_AGENT,
+    signal: new AbortController().signal,
+  })
+  assert.deepEqual(
+    result,
+    { thread: 'advisor-1', reply: '## 当前判断\nUse B.' },
+    'activation.result 的最后一条消息是 work-sync 答复时，仍必须返回本次消息那一轮的答复',
+  )
+}
+
+console.log('dsh-tool-consult: 11/11 不变量通过')
