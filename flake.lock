@@ -261,11 +261,11 @@
         "systems": "systems_4"
       },
       "locked": {
-        "lastModified": 1797183503,
-        "narHash": "sha256-D4sPQ2K+Y8/lFHyv3s1hgj+b9ZecE+ywP9dNw6nhdAE=",
+        "lastModified": 1797501206,
+        "narHash": "sha256-RgTj23daIEA9UJ7DE9ty7QlAfWxmRAaA6Or8wuyLD4I=",
         "owner": "Moraxyc",
         "repo": "deepseek-harness.nix",
-        "rev": "31038781bb96da925a7472564bd2d022f0f10329",
+        "rev": "d864658ffcbc2515dcb13e94bee0977ad198b8ba",
         "type": "github"
       },
       "original": {
