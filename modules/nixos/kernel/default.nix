@@ -11,7 +11,7 @@ in
 {
   options.${namespace}.kernel.cachyos = with lib; {
     enable = mkEnableOption ''
-      CachyOS 7.3.5 server 内核（BBR 作为默认拥塞控制）。
+      CachyOS 7.3.9 server 内核（BBR 作为默认拥塞控制）。
 
       这段 override 与 nix-config-vps 的服务端配置逐字相同：同一个
       nix-cachyos-kernel rev + 同一套 override 才得到同一个内核派生
@@ -32,23 +32,23 @@ in
     # 编进内核并作为默认拥塞控制。桌面侧不再加 net.* sysctl，队列规则用内核默认值。
     boot.kernelPackages = pkgs.linuxKernel.packagesFor (
       pkgs.cachyosKernels.linux-cachyos-server.override {
-        version = "7.3.5";
+        version = "7.3.9";
 
         src = pkgs.fetchurl {
-          url = "https://github.com/CachyOS/linux/releases/download/cachyos-7.3.5-2/cachyos-7.3.5-2.tar.gz";
-          hash = "sha256-uyKtmeEEL66IO6txNm+DOTZ7dMBFAE/pKtSSMzkJLgc=";
+          url = "https://github.com/CachyOS/linux/releases/download/cachyos-7.3.9-1/cachyos-7.3.9-1.tar.gz";
+          hash = "sha256-81QtZ2kfCnE6tnetr67DOY3q/NLQ1sbF3lpYfhsKxMg=";
         };
 
         cachyosConfigFile = pkgs.fetchurl {
-          url = "https://raw.githubusercontent.com/CachyOS/linux-cachyos/6c4d2ba46a5ed60c88c7d49c77b0fd1c500c2df5/linux-cachyos-server/config";
-          hash = "sha256-ZFljMB3bv37+lN3rjqRKJl+reUYufr4688YKlP17Peg=";
+          url = "https://raw.githubusercontent.com/CachyOS/linux-cachyos/876d316c708182d17e3264658df21aab3ff2d911/linux-cachyos-server/config";
+          hash = "sha256-MrPCAEv4ZAoaKA8M7qt6Q0dl600kbLgZEez/ES3eb1A=";
         };
 
         cachyosPatchesSrc = pkgs.fetchgit {
           url = "https://github.com/CachyOS/kernel-patches.git";
-          rev = "664442dd1a913ef8838453828d26ae13b2e7334d";
+          rev = "fcb48826ced6344915f3445013be05ba21f72aa8";
           rootDir = "7.3/";
-          hash = "sha256-yH6bT7EYPTP9ecaYk+JG771JSYkQgRtSlY0QWq5/VJ4=";
+          hash = "sha256-mXQx4EpAUy77ExyxsyGWUCiKx2Mzt2pe8TS9s3lcgzw=";
         };
 
         bbr3 = true;
