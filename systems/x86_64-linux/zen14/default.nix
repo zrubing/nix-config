@@ -348,6 +348,10 @@ in
       dataDir = "/var/lib/browseros-neo";
     };
 
+    # 登录/验证码人工接管地址查询（当前仅本机 loopback noVNC）。
+    # 具体 URL 由上面的 BrowserOS 配置推导，共享提示词只引用命令名。
+    browseros-handoff.enable = true;
+
     proxysql = {
       enable = proxysqlEnabled;
       configFile = lib.mkIf proxysqlEnabled config.sops.templates."proxysql.cnf".path;

@@ -185,6 +185,12 @@ let
         # MCP 工具共 86 KB，而整份系统提示词只有 9.6 KB —— 想瘦身前缀只能从这里动，
         # 抠提示词文本是错的量级。
         ++ lib.optional (cfg ? toolLoading) "toolLoading: ${yamlScalar cfg.toolLoading}"
+        # 单次 MCP 工具调用超时（dsh-mcp-client 默认 60s）。长阻塞工具
+        # （如 browseros-neo 的 request_human_help，claw-server 按 75s 分块等待）
+        # 必须高于 60s，否则客户端会在服务端返回前取消请求：
+        # browseros-ai/BrowserOS#4031。
+        ++ lib.optional (cfg ? toolCallTimeoutMs)
+          "toolCallTimeoutMs: ${yamlScalar cfg.toolCallTimeoutMs}"
         ++ lib.optional (cfg ? catalogDescriptionMaxLength)
           "catalogDescriptionMaxLength: ${yamlScalar cfg.catalogDescriptionMaxLength}";
     in
@@ -578,6 +584,11 @@ rec {
       dsh = {
         transport = "streamable-http";
         toolLoading = "on-demand";
+        # request_human_help 的第一段服务端等待是 75s（#4031），默认 60s 会先超时。
+        # 取 120s 留出余量；登录场景仍走非阻塞 neo-takeover-url 流程，不依赖阻塞调用。
+        toolCallTimeoutMs = 120000;
+        # on-demand 目录默认把描述截到 160 字符，放宽到覆盖 human-help 的说明。
+        catalogDescriptionMaxLength = 400;
         url = "http://127.0.0.1:9010/mcp";
       };
       codex = {

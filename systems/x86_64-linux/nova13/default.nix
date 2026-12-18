@@ -167,6 +167,10 @@ in
       extraAfterUnits = [ "podman-neo.service" ];
     };
 
+    # 登录/验证码人工接管地址查询（经 neo-preview 的 /vnc 代理，ET 地址可达）。
+    # 具体 URL 由上面的 BrowserOS 配置推导，共享提示词只引用命令名。
+    browseros-handoff.enable = true;
+
     # Multica 自托管：podman 容器（backend/web）+ 本机 postgres，固定在本机，
     # 不再依赖集群与 OIDC 凭证。见 modules/nixos/multica-server。
     multica-server = {

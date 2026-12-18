@@ -151,7 +151,7 @@ function fakeContext() {
 
 async function testReview() {
   const pages = new Map()
-  const opened = [], reviews = [], cards = [], injected = []
+  const opened = [], reviews = [], cards = [], injected = [], handoffs = []
   const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor
   let response = 'skip', answer = 0, pageNumber = 0, reads = 0
   let verifiedUrl = url => url
@@ -210,15 +210,17 @@ async function testReview() {
     yield { type: 'text-delta', index: 0, text: response === 'invalid' ? '{}' : JSON.stringify({ decisions }) }
     yield { type: 'finish', reason: { kind: 'stop' } }
   } }
-  ctx.userQuestions = { async ask({ questions }) {
+  ctx.userQuestions = { async ask({ questions, signal }) {
     cards.push(questions)
+    handoffs.push({ signal, card: signal[Symbol.for('dsh.browseros.handoff')] })
+    if (answer === -2) return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
     if (answer === 0) for (const p of pages.values()) {
       p.verified = true
       p.url = verifiedUrl(p.url)
     }
     return { answers: [{ id: questions[0].id, selected: answer === -1 ? [] : [questions[0].options[answer].label] }] }
   } }
-  apply(ctx, Config({ endpoint: mcp.url, concurrency: 1, fetchFallbackHttp: false, takeoverCommand: '', reviewTimeoutMs: 1000 }))
+  apply(ctx, Config({ endpoint: mcp.url, concurrency: 1, fetchFallbackHttp: false, takeoverCommand: '', reviewTimeoutMs: 1000, handoffTimeoutMs: 1000 }))
   for (const name of ['search', 'fetch']) {
     ctx.web[name] = (...args) => registered[name][0][name](...args)
     ctx.web[`${name}Ready`] = async () => true
@@ -310,6 +312,8 @@ async function testReview() {
     const failed = await step()
     assert.match(failed, /页面地址或搜索条件已改变/)
     assert.doesNotMatch(failed, /confirmed content/)
+    assert.equal(handoffs.at(-1).card.read, 0)
+    assert.match(handoffs.at(-1).card.failures[0], /页面地址或搜索条件已改变/)
     assert.equal(pages.size, 1)
     pages.clear()
     verifiedUrl = url => url
@@ -329,6 +333,11 @@ async function testReview() {
     assert.equal(cards.length, beforeCards + 1)
     assert.equal(resumed.match(/resumed\./g)?.length, 5)
     assert.doesNotMatch(resumed, /google_abuse|sei=test/)
+    const { card } = handoffs.at(-1)
+    assert.equal(card.status, 'checked')
+    assert.equal(card.count, 5)
+    assert.equal(card.read, 5)
+    assert.doesNotMatch(JSON.stringify(card), /alternate|google_abuse|sei=test|takeover/)
     assert.equal(pages.size, 0)
 
     verifiedUrl = url => url.replace('?', '?sei=test&').replace(/%20/g, '+').replace(/'/g, '%27')
@@ -367,9 +376,20 @@ async function testReview() {
       const before = reads
       await fetch('https://locked.test/only')
       assert.match(await step(), /skipped by user/)
+      assert.equal(handoffs.at(-1).card.status, 'skipped')
       assert.equal(reads, before)
       assert.equal(pages.size, 0)
     }
+    reset()
+    response = 'handoff'
+    answer = -2
+    await step('Find report')
+    await fetch('https://locked.test/timeout')
+    assert.match(await step(), /未收到确认/)
+    assert.equal(handoffs.at(-1).card.status, 'expired')
+    assert.equal(pages.size, 0)
+    assert.ok(handoffs.every(({ signal, card }) => signal.aborted && card.id))
+    assert.equal(new Set(handoffs.map(h => h.card.id)).size, handoffs.length)
     console.log('web review: bounded defer, terminal review, wrong tab, missing evidence, invalid response, timeout and skip passed')
   } finally {
     reset()
