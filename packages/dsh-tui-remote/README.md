@@ -18,7 +18,38 @@
 | `session-route-context.patch` | 恢复的会话带上它自己的模型与上下文窗口（`/resume` 冷会话不再停在旧模型、ctx 条不再消失） |
 | `projection-frames.patch` | 跟上 Host 0.2.2 的 `session/control` 帧格式（一事件一帧 + `changes: [{ key, val }]`），否则基线之后的投影全部冻住 |
 | `message-list-measure-loop.patch` | `showAll`（Ctrl+E）在超长会话上打满一核：缓存上限抬到「可见行数 + 64」，且只有真变更才重挂测量，见 `default.nix` 注释 |
-| `startup-model.patch` | **暂存，未接入构建**：`--model` 启动路由，见下 |
+| `startup-model.patch` | `--model` 启动新会话并设置会话级模型（不动部署默认），见下 |
+| `remote-subagents.patch` | 远程会话的 Ctrl+A 子代理面板：从宿主投影与子会话流恢复子代理目录、状态和进度 |
+| `remote-host-commands.patch` | 远程会话没有 `native.dsh`，DSH 扩展层不会挂载，宿主 `commands/list` 的命令（`/dream`、`/goal`、`/plan` 等）从未进入斜杠命令表。新增轻量桥接：每次 bind 后合并宿主描述符（`external: true`），并将 `runExternalCommand*` 接到 `ctx.commands`；同时兼容 `commands.execute` 的 3 参旧调用形状 |
+| `remote-subagent-hydration.patch` | 历史子代理详情按需读取子会话持久化投影/日志，修复 `unknown` 详情误显示 `0ms`/`0 tools` 并补全真实状态、模型、token、工具与错误 |
+
+## 子代理进度（Ctrl+A）
+
+远程模式没有本地 DSH extension（`capabilities.native` 为空），`channel.subagents`
+一直是空的，所以按 Ctrl+A 看不到任何子代理。`remote-subagents.patch` 把宿主已有事实
+翻译成共享 activity projection 本来就在消费的 neutral `subagent.start/end` 事件：
+
+1. 从父会话的 `subagentCatalog` 投影和耐久 `subagent/catalog` 事件发现直接子级
+   （含 `continuable` 咨询 thread）。
+2. 用子级的 `subagentTiming` 投影判断正在运行、完成或失败，用 `modelSelection` 投影
+   填模型；没有实时投影的历史子级先显示为 `unknown`，等它恢复运行再转 `running`。
+3. 子级运行或恢复时用直接子代理地址（`kind: 'subagent'` +
+   `parentSessionId`/`childSessionId`/`mode`）打开它自己的 `session/follow` 流
+   （宿主拒绝用普通 `session` 地址 follow subagent Session），把 translator 产出的
+   `assistant.*` / `tool.*` 事件加上 `parentCallId = 子会话 id`，交给共享 activity
+   projection 更新子代理卡片的输出行、工具调用与 token。
+4. 初始子级事件并入 `history()`，之后的事件在 channel 订阅前先排队，避免打开会话
+   到第一次订阅之间的竞态。
+5. 历史/非实时子级在打开详情或 Agent View 时，按需调用宿主 `session/projections`
+   和子代理地址的 `session/events`（最近 200 条消息），把真实状态、模型、duration、
+   tokens、工具调用、输出与错误摘要通过同一条 `subagent.start/end` + lane 事件通路
+   补上；同一子级只请求一次。尚未加载时界面显示占位符 `—`，不再把 `createdAt`
+   当完成时间显示 `0ms` 或伪造 `default` / `0 tools`。
+
+验证：`verify:remote-subagents`（已加入 `verify:build`）固定历史/运行/恢复/失败、
+父投影重复刷新、投影消失、external 子级与历史详情 hydration 等分支；
+`verify-agent-view-ui` 固定未加载历史行的占位显示与 `onHydrate` 触发；
+`docs/dsh-tui-remote-design.md` §45 记录现场与验收。
 
 ## 断线续传（`session/follow` / `session/control`）
 
@@ -171,37 +202,25 @@ Host 的 `ask_user_question` 默认是 **legacy 阻塞模式**（`dsh-tool-ask-u
 旧子串命中」的超集性质）；`verify-model-picker-ui.tsx` 另加一段真实终端的搜索用例：
 输入 `sm2` 后只剩 `Short model 2` 且带焦点，Esc 先清过滤、再按才关选择器。
 
-## `--model`（暂未接入）
-
-以下为原设计，当前构建不包含该补丁：启动器仍会把 `--model` 的值搬进
-`DSH_TUI_MODEL` 并从 argv 剔除，但远程入口不会读取它，等同于未设置。
-
-`startup-model.patch` 保留为草稿，但**不在 `patches` 里**：
-
-1. 它按旧版源码行号生成（`session.ts:1556`），套不上 v0.16.1；
-2. 它依赖的 `agentDefaultModel.readConfig/editConfig` 在 Host 侧没有
-   `typert.remote-client` 面，运行时也无法工作。
-
-修好这两点前不参与构建，避免整个包被一个未验证的叠加补丁卡死。下面保留原设计说明，
-供后续实现时对照。
+## `--model` 启动新会话
 
 `dsh-tui-remote --model deepseek-relay/deepseek-flash:max`（`--model=…` 亦可；
 裸 `--model` 不带值时与 `DSH_TUI_MODEL` 同用，`dshTui` 同款约定）。
 
 1. 启动器（`modules/home/dsh`）只把值搬进 `DSH_TUI_MODEL` 并从 argv 剔除 —— 不解析，
    否则 TUI 的启动提示词解析会把它当成要发的消息。
-2. 远程入口解析成 `{provider, model, reasoningEffort?}`；没写 `:<effort>` 时用本机
-   `/effort` 记住的档位，再没有就用宿主默认路由的档位。
-3. 打开的会话（含 `/new` 新建的）若不是该路由，走一次 `session/selectModel`。
-   该调用会把选择存成**部署默认模型**（`agent-default-model` 行整块替换），所以前后
-   各读一次 `agentDefaultModel`，写完原样写回：`--model` 只影响这次启动，不搬动网页端
-   的默认模型。恢复失败即失败，不吞。
-4. 恢复已有会话时同样按起点校准（文档里"恢复的会话沿用其最后一次请求的路由"在远程
-   模式下不成立 —— 那条规则是 TUI 自己的持久化，远程会话的路由由 Host 记录）。
+2. 远程入口把值解析成 `{provider, model, reasoningEffort?}`；格式错误直接报错退出。
+3. **带 `--model` 时总是新建一个当前目录会话**，不恢复本目录最近会话（已有会话保留
+   自己 `/model` 记录的路由，恢复它会让 `--model` 看起来没生效）；与 `--resume` /
+   `--continue` / `-c` 互斥（含没有历史目标的裸 `--resume`）。
+4. 新会话创建后调用 `session/selectModel` 并带 `persistDefault:false`：只在会话日志里
+   写 `model/selection`，不改 profile 的 `agent-default-model` 部署默认。档位取
+   `:<effort>`，省略时由宿主按该模型的默认档位解析。
+5. 同一次启动里 `/new` 新建的会话也带该路由；用 `/resume` 打开的旧会话保持自己的路由。
 
-夹具（构造 patch 时已核对，套在 remote-mode.patch 之上）：`entry.ts` 10 行上下文、
-`session.ts:1556` 的 `close()` 收尾、`startup.ts` 的 `@@ -14/-21/-31/-94` ——
-上游改这几处要跟着改。
+宿主侧配套补丁在 `pkgs/dsh-local/patches/dsh-session-select-model-scoped.patch`：
+`session/selectModel` 增加可选 `persistDefault`（缺省 `true` 保持上游行为），并同步
+宿主/客户端的 typert schema。远程客户端依赖宿主认这个字段，两边版本要一起部署。
 
 ## 升级验收
 

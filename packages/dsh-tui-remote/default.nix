@@ -111,9 +111,25 @@ stdenv.mkDerivation (finalAttrs: {
   # remote-link-visibility.patch 让这条重连在界面上可见（断线常驻提示 / 恢复提示），
   # 并把宿主重启造成的 `turn.end interrupted` 与用户 Esc 的 `aborted` 分成两种文案。
   #
-  # startup-model.patch 暂不接入：它按旧版源码行号生成（session.ts:1556），套不上
-  # v0.16.1；且它依赖的 agentDefaultModel 在 Host 侧没有 typert.remote-client 面。
-  # 修好前不参与构建，避免整个包被一个未验证的叠加补丁卡死。
+  # startup-model.patch：远程 `--model` 启动路由。带 --model 时新建会话（不恢复
+  # 现有会话），用 `session/selectModel` 的 `persistDefault:false` 只给该会话写路由，
+  # 不改部署默认；同一启动中 `/new` 也沿用该路由。须排在 projection-frames 之后。
+  #
+  # remote-subagents.patch：远程会话的 Ctrl+A 子代理面板拿不到子代理目录与进度。
+  # 远程模式没有本地 DSH extension（capabilities.native 为空），channel.subagents
+  # 一直是空的。补丁从父会话的 subagentCatalog 投影/`subagent/catalog` 事件发现子级，
+  # 用子级 subagentTiming/modelSelection 投影判断运行/结束与模型，再用 direct-subagent
+  # 地址打开子级 session/follow，把 assistant/tool 流量挂到该子级的 lane，翻译成
+  # 共享 activity projection 已有的 subagent.start/end 事件；历史子级显示为 unknown。
+  # 须排在 startup-model.patch 之后（都改 remote/session.ts）。
+  #
+  # remote-subagent-hydration.patch：历史子级不在 attach 时的 live control fold 里，
+  # bootstrap 的 unknown 占位会让详情把 createdAt 当完成时间显示 0ms / 0 tools /
+  # default / No summary yet。补丁在打开子代理详情或 Agent View 时按需调用宿主的
+  # `session/projections` 和子代理地址的 `session/events`（最近 200 条消息），把真实
+  # 状态、时间、模型、token、工具调用、输出与错误摘要通过同一条 activity projection
+  # 事件通路补齐；同一子级只请求一次，子级恢复运行时仍由 session/follow live 流接管。
+  # 尚未加载的 unknown 行显示占位符 `—`，不再伪造 0ms / Completed / 0 tools / default。
   #
   # ctrl-o-layout.patch 修长会话 Ctrl+O 卡顿：展开模式不再写进每行的高度签名
   # （否则一次按键让整段 transcript 的实测高度全部失效，窗口扩展循环把已绘制
@@ -162,6 +178,10 @@ stdenv.mkDerivation (finalAttrs: {
     ./session-route-context.patch
     ./projection-frames.patch
     ./message-list-measure-loop.patch
+    ./startup-model.patch
+    ./remote-subagents.patch
+    ./remote-host-commands.patch
+    ./remote-subagent-hydration.patch
   ];
 
   # pnpm 11 从 **workspace 清单**读 trustPolicy / minimumReleaseAge，命令行

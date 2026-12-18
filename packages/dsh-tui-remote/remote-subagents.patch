@@ -1,0 +1,842 @@
+diff --git a/package.json b/package.json
+index ff9f8db..7b4101b 100644
+--- a/package.json
++++ b/package.json
+@@ -162,6 +162,7 @@
+     "verify:patch-surface": "node --import tsx/esm scripts/verify-patch-surface.ts && node --import tsx/esm scripts/verify-lite-profile-rows.mjs",
+     "verify:fixed-window": "node scripts/verify-fixed-window.mjs",
+     "verify:subagent-failure": "node --import tsx/esm scripts/verify-subagent-failure.ts",
++    "verify:remote-subagents": "node --import tsx/esm scripts/verify-remote-subagents.ts",
+     "verify:web-coexistence": "node scripts/verify-web-coexistence.mjs",
+     "verify:plugin-spec": "node --import tsx/esm scripts/verify-plugin-spec.ts",
+     "verify:plugin-grants": "node --import tsx/esm scripts/verify-plugin-grants.ts",
+diff --git a/scripts/run-verify-build.mjs b/scripts/run-verify-build.mjs
+index bd0d2c9..5251710 100644
+--- a/scripts/run-verify-build.mjs
++++ b/scripts/run-verify-build.mjs
+@@ -124,6 +124,7 @@ const GATES = [
+   'verify:migrate-sessions',
+   'verify:fixed-window',
+   'verify:subagent-failure',
++  'verify:remote-subagents',
+   'verify:source-hygiene',
+   'verify:sync-profile',
+   'verify:renderer-primitives',
+diff --git a/scripts/verify-remote-subagents.ts b/scripts/verify-remote-subagents.ts
+new file mode 100644
+index 0000000..0161b04
+--- /dev/null
++++ b/scripts/verify-remote-subagents.ts
+@@ -0,0 +1,208 @@
++#!/usr/bin/env node --import tsx/esm
++/**
++ * Remote subagent roster/status tracker gate.
++ *
++ * The remote client has no DSH subagent extension, so `remote/subagents.ts`
++ * turns host projections and durable catalog events into the neutral
++ * `subagent.start/progress/end` Agent Events the channel's activity projection
++ * already consumes. This script pins that translation without a host.
++ */
++import { createRemoteSubagents } from '../src/dsh-adapter/remote/subagents.js'
++import type { RemoteProjections } from '../src/dsh-adapter/remote/projections.js'
++import type { AgentEvent } from '../src/agent/events.js'
++
++let failed = 0
++function check(name: string, ok: boolean, detail?: string): void {
++  if (ok) {
++    console.log(`  ✓ ${name}`)
++    return
++  }
++  failed += 1
++  console.log(`  ✗ ${name}${detail === undefined ? '' : ` — ${detail}`}`)
++}
++
++function fakeProjections(): {
++  projections: RemoteProjections
++  set(sessionId: string, key: string, value: unknown): void
++  remove(sessionId: string, key: string): void
++} {
++  const values = new Map<string, Map<string, unknown>>()
++  const listeners = new Map<string, Set<() => void>>()
++  const notify = (sessionId: string): void => {
++    for (const listener of listeners.get(sessionId) ?? []) listener()
++  }
++  const projections: RemoteProjections = {
++    ready: Promise.resolve(),
++    values(sessionId) {
++      const row = values.get(sessionId)
++      return row === undefined ? undefined : Object.fromEntries(row)
++    },
++    get<T>(sessionId: string, key: string) {
++      return values.get(sessionId)?.get(key) as T | undefined
++    },
++    seed(sessionId, block) {
++      const row = values.get(sessionId) ?? new Map<string, unknown>()
++      for (const [key, value] of Object.entries(block.values)) row.set(key, value)
++      values.set(sessionId, row)
++      notify(sessionId)
++    },
++    subscribe(sessionId, listener) {
++      const set = listeners.get(sessionId) ?? new Set<() => void>()
++      set.add(listener)
++      listeners.set(sessionId, set)
++      return () => {
++        set.delete(listener)
++      }
++    },
++    async close() {},
++  }
++  return {
++    projections,
++    set(sessionId, key, value) {
++      const row = values.get(sessionId) ?? new Map<string, unknown>()
++      row.set(key, value)
++      values.set(sessionId, row)
++      notify(sessionId)
++    },
++    remove(sessionId, key) {
++      const row = values.get(sessionId)
++      if (row === undefined) return
++      row.delete(key)
++      notify(sessionId)
++    },
++  }
++}
++
++const PARENT = 'parent'
++const CHILD = 'child-1'
++const catalog = [{ id: CHILD, createdAt: 1000, mode: 'continuable', label: 'review: child task', name: 'agent-1' }]
++
++// 1. Historical child with no live timing: visible as unknown, no stream.
++{
++  const fake = fakeProjections()
++  fake.set(PARENT, 'subagentCatalog', catalog)
++  const emitted: AgentEvent[][] = []
++  const streams: string[] = []
++  const tracker = createRemoteSubagents({
++    parentSessionId: PARENT,
++    projections: fake.projections,
++    emit: events => emitted.push([...events]),
++    ensureStream: (id, mode) => streams.push(`${id}:${mode}`),
++  })
++  const initial = tracker.bootstrap()
++  check('historical child seeds start+unknown end', initial.map(event => event.type).join(',') === 'subagent.start,subagent.end',
++    JSON.stringify(initial))
++  check('unknown end has unknown status', initial[1]?.type === 'subagent.end' && initial[1].status === 'unknown')
++  tracker.start()
++  check('historical child does not open a follow stream', streams.length === 0)
++  tracker.dispose()
++}
++
++// 2. Running child at open: start event, stream opened; timing end emits end;
++//    resumed run emits a second start and re-ensures the stream.
++{
++  const fake = fakeProjections()
++  fake.set(PARENT, 'subagentCatalog', catalog)
++  fake.set(CHILD, 'subagentTiming', { settledMs: 0, active: { since: 1100, through: 1200 } })
++  fake.set(CHILD, 'modelSelection', { lastUsed: null, next: { provider: 'openai', model: 'gpt-test' } })
++  const emitted: AgentEvent[][] = []
++  const streams: string[] = []
++  const tracker = createRemoteSubagents({
++    parentSessionId: PARENT,
++    projections: fake.projections,
++    emit: events => emitted.push([...events]),
++    ensureStream: (id, mode) => streams.push(`${id}:${mode}`),
++  })
++  const initial = tracker.bootstrap()
++  check('running child seeds start only', initial.length === 1 && initial[0]?.type === 'subagent.start')
++  check('start carries lane, model, and running time',
++    initial[0]?.type === 'subagent.start'
++    && initial[0].parentCallId === CHILD
++    && initial[0].model === 'gpt-test'
++    && initial[0].time === 1100,
++    JSON.stringify(initial[0]))
++  tracker.start()
++  check('running child opens its follow stream with the subagent address mode',
++    streams.length === 1 && streams[0] === `${CHILD}:continuable`, JSON.stringify(streams))
++  fake.set(CHILD, 'subagentTiming', { settledMs: 500, lastTurnCompleted: true, lastTurnEndedAt: 1600 })
++  check('closed turn emits completed end',
++    emitted.length === 1 && emitted[0]?.[0]?.type === 'subagent.end'
++    && emitted[0][0].status === 'completed'
++    && emitted[0][0].time === 1600,
++    JSON.stringify(emitted))
++  fake.set(CHILD, 'subagentTiming', { settledMs: 500, active: { since: 2000, through: 2000 } })
++  check('resumed child emits new start',
++    emitted.length === 2 && emitted[1]?.[0]?.type === 'subagent.start' && emitted[1][0].time === 2000,
++    JSON.stringify(emitted))
++  // session.ts makes ensureStream idempotent; the tracker simply asks again.
++  check('resumed child requests stream again', streams.length === 2)
++  fake.set(CHILD, 'subagentTiming', { settledMs: 900, lastTurnCompleted: false, lastTurnEndedAt: 2200 })
++  check('failed turn emits failed end',
++    emitted.length === 3 && emitted[2]?.[0]?.type === 'subagent.end' && emitted[2][0].status === 'failed')
++  tracker.dispose()
++}
++
++// 3. Live catalog arrival after start + parent projection arriving later.
++{
++  const fake = fakeProjections()
++  fake.set(PARENT, 'subagentCatalog', [])
++  const emitted: AgentEvent[][] = []
++  const streams: string[] = []
++  const tracker = createRemoteSubagents({
++    parentSessionId: PARENT,
++    projections: fake.projections,
++    emit: events => emitted.push([...events]),
++    ensureStream: (id, mode) => streams.push(`${id}:${mode}`),
++  })
++  tracker.bootstrap()
++  tracker.start()
++  tracker.recordCatalogEvent({
++    version: 3,
++    childId: 'child-live',
++    childCreatedAt: 3000,
++    mode: 'continuable',
++    label: 'review: live child',
++    name: 'agent-2',
++  })
++  check('live catalog event emits start and opens stream',
++    emitted.length === 1 && emitted[0]?.[0]?.type === 'subagent.start'
++    && emitted[0][0].agentId === 'child-live'
++    && streams.length === 1 && streams[0] === 'child-live:continuable',
++    JSON.stringify(emitted))
++  // The parent projection may repeat the same entry; it must not duplicate it.
++  fake.set(PARENT, 'subagentCatalog', [{ id: 'child-live', createdAt: 3000, mode: 'continuable', label: 'review: live child', name: 'agent-2' }])
++  check('projection refresh does not duplicate a live child', emitted.length === 1 && streams.length === 1)
++  // A child that disappears from the control fold without a turn end settles unknown.
++  fake.set('child-live', 'subagentTiming', { settledMs: 10, active: { since: 3100, through: 3100 } })
++  fake.remove('child-live', 'subagentTiming')
++  const last = emitted[emitted.length - 1]?.[0]
++  check('disappearing timing settles a running child as unknown', last?.type === 'subagent.end' && last.status === 'unknown',
++    JSON.stringify(emitted))
++  tracker.dispose()
++}
++
++// 4. External catalog children never get a local follow stream.
++{
++  const fake = fakeProjections()
++  fake.set(PARENT, 'subagentCatalog', [{ id: 'ext-1', createdAt: 4000, mode: 'external', label: 'external task' }])
++  const emitted: AgentEvent[][] = []
++  const streams: string[] = []
++  const tracker = createRemoteSubagents({
++    parentSessionId: PARENT,
++    projections: fake.projections,
++    emit: events => emitted.push([...events]),
++    ensureStream: (id, mode) => streams.push(`${id}:${mode}`),
++  })
++  const initial = tracker.bootstrap()
++  tracker.start()
++  check('external child seeds unknown with no stream',
++    initial.map(event => event.type).join(',') === 'subagent.start,subagent.end'
++    && streams.length === 0 && emitted.length === 0)
++  tracker.dispose()
++}
++
++if (failed > 0) {
++  console.error(`\nremote subagents gate: ${failed} check(s) failed`)
++  process.exit(1)
++}
++console.log('\nremote subagents gate: all checks passed')
+diff --git a/src/dsh-adapter/remote/session.ts b/src/dsh-adapter/remote/session.ts
+index 5763d59..90ef5ab 100644
+--- a/src/dsh-adapter/remote/session.ts
++++ b/src/dsh-adapter/remote/session.ts
+@@ -20,14 +20,22 @@ import { createDshTranslator } from '../backend/translate.js'
+ import type { RemoteResult, RemoteStream } from './connection.js'
+ import type { RemoteApprovals, ApprovalOutcome, RemoteQuestionAnswer } from './approvals.js'
+ import type { RemoteCatalog } from './catalog.js'
+-import { openLiveStream, type LiveStreamHost } from './live.js'
++import { openLiveStream, type LiveStream, type LiveStreamHost } from './live.js'
+ import { createRemotePermissionModes, type RemotePermissionCatalog } from './permissions.js'
+ import type { ModelSelectionProjection, RemoteProjections } from './projections.js'
++import { createRemoteSubagents } from './subagents.js'
+ 
+ /** The `session/*` methods this adapter calls. */
+ export interface SessionRemote {
+   follow(request: {
+-    readonly address: { readonly kind: 'session'; readonly sessionId: string }
++    readonly address:
++      | { readonly kind: 'session'; readonly sessionId: string }
++      | {
++          readonly kind: 'subagent'
++          readonly parentSessionId: string
++          readonly childSessionId: string
++          readonly mode: 'one-shot' | 'continuable' | 'unknown'
++        }
+     readonly maxMessages?: number
+     /** Opt in to the transient per-token frames. Without it the Host sends
+      *  only durable events, so a turn appears whole when it settles. */
+@@ -209,14 +217,14 @@ export async function openRemoteSession(
+   // Replayed image blocks carry a durable reference, never inline bytes: the
+   // reader resolves it through `session/attachment`, the Host's own
+   // authorization-scoped reader for images proven reachable from this log.
+-  const translator = createDshTranslator({
++  const createTranslator = (targetSessionId: string) => createDshTranslator({
+     tools: () => undefined,
+     scope: () => undefined,
+     attachments: () => ({
+       readImage: async (attachment: ImageBlock['attachment'], signal?: AbortSignal) => {
+         // The whole reference goes over the wire: the Host checks it against the
+         // stored object instead of trusting an id from the replayed log.
+-        const result = await sessions.attachment({ sessionId, attachment })
++        const result = await sessions.attachment({ sessionId: targetSessionId, attachment })
+         if (!result.ok || result.value === undefined) {
+           throw new Error(`remote: session/attachment failed: ${result.error?.message ?? 'unknown error'}`)
+         }
+@@ -225,7 +233,10 @@ export async function openRemoteSession(
+       },
+     }),
+   })
++  const translator = createTranslator(sessionId)
+   const listeners = new Set<(batch: readonly AgentEvent[], meta: AgentEventMeta) => void>()
++  let subscribed = false
++  const pendingSynthetic: Array<{ readonly events: readonly AgentEvent[]; readonly meta: AgentEventMeta }> = []
+   let history: readonly AgentEvent[] = []
+   let cursor = 0
+   let status: AgentSessionStatus = 'starting'
+@@ -243,6 +254,106 @@ export async function openRemoteSession(
+     if (batch.length === 0 && meta.wake === undefined) return
+     for (const listener of listeners) listener(batch, meta)
+   }
++  /** Deliver synthetic events now, or queue them until the channel subscribes. */
++  const emitSynthetic = (batch: readonly AgentEvent[], meta: AgentEventMeta): void => {
++    if (batch.length === 0) return
++    if (subscribed) {
++      emit(batch, meta)
++      return
++    }
++    pendingSynthetic.push({ events: batch, meta })
++  }
++
++  const childStreams = new Map<string, LiveStream>()
++  const laneEvent = (event: AgentEvent, childId: string): AgentEvent | undefined => {
++    switch (event.type) {
++      case 'assistant.attempt.start':
++      case 'assistant.delta':
++      case 'assistant.message':
++      case 'tool.call':
++      case 'tool.result':
++      case 'tool.progress':
++      case 'tool.output':
++        return { ...event, parentCallId: childId }
++      default:
++        return undefined
++    }
++  }
++  const emitChildLane = (childId: string, events: readonly AgentEvent[], meta: AgentEventMeta): void => {
++    const lane: AgentEvent[] = []
++    for (const event of events) {
++      const mapped = laneEvent(event, childId)
++      if (mapped !== undefined) lane.push(mapped)
++    }
++    emitSynthetic(lane, meta)
++  }
++
++  /**
++   * Follow one child session and feed its assistant/tool traffic into the
++   * parent channel's activity projection under the child's lane.
++   */
++  const ensureChildStream = (childId: string, mode: 'one-shot' | 'continuable' | 'unknown'): void => {
++    if (closed || childStreams.has(childId)) return
++    const childTranslator = createTranslator(childId)
++    const request = {
++      // A subagent Session is only addressable through its durable parent link.
++      address: {
++        kind: 'subagent',
++        parentSessionId: sessionId,
++        childSessionId: childId,
++        mode,
++      } as const,
++      maxMessages: 200,
++      assistantStream: true,
++    }
++    let opened = false
++    let childCursor = 0
++    let stream: LiveStream | undefined
++    const applyChildEvent = (event: SessionEvent): void => {
++      if (event.seq <= childCursor) return
++      childCursor = Math.max(childCursor, event.seq)
++      emitChildLane(childId, childTranslator.translateEvent(event), { replay: false })
++    }
++    const live = openLiveStream<FollowSnapshot, FollowDelta>(deps.live, {
++      name: `session/follow:${childId}`,
++      open: (signal) => sessions.follow(request, signal),
++      isSnapshot: (frame): frame is FollowSnapshot => frame.type === 'snapshot',
++      replace: (childSnapshot) => {
++        const records = childSnapshot.records.map((record) => record.event as SessionEvent)
++        if (!opened) {
++          opened = true
++          childCursor = childSnapshot.cursor
++          emitChildLane(childId, childTranslator.translateReplay(records), { replay: false })
++          return
++        }
++        childTranslator.resync(childSnapshot.assistantStream?.revision)
++        for (const event of records) applyChildEvent(event)
++        childCursor = Math.max(childCursor, childSnapshot.cursor)
++      },
++      update: (frame) => {
++        if (frame.type === 'event') applyChildEvent(frame.event as SessionEvent)
++        else if (frame.type === 'assistant-stream') {
++          emitChildLane(childId, childTranslator.translateFrame(frame.frame as AssistantStreamFrame), {
++            replay: false,
++            wake: 'frame',
++          })
++        }
++      },
++      failed: (error) => {
++        if (debug) process.stderr.write(`remote: follow child ${childId} stopped: ${String(error)}\n`)
++        if (stream !== undefined && childStreams.get(childId) === stream) childStreams.delete(childId)
++      },
++    })
++    stream = live
++    childStreams.set(childId, live)
++  }
++
++  const subagents = createRemoteSubagents({
++    parentSessionId: sessionId,
++    projections,
++    emit: (events) => emitSynthetic(events, { replay: false }),
++    ensureStream: ensureChildStream,
++  })
+ 
+   /**
+    * Resolves with the first generation's snapshot; rejects when the stream is
+@@ -261,6 +372,9 @@ export async function openRemoteSession(
+     cursor = Math.max(cursor, event.seq)
+     if (event.type === 'turn/start') status = 'running'
+     if (event.type === 'turn/end') status = 'idle'
++    if ((event as { readonly type?: string }).type === 'subagent/catalog') {
++      subagents.recordCatalogEvent((event as { readonly data?: unknown }).data)
++    }
+     const translated: AgentEvent[] = [...translator.translateEvent(event)]
+     // The Host keeps its own message id and files our requestId under
+     // `source.rpcId` — that is the id the channel tracks the preview by.
+@@ -286,7 +400,13 @@ export async function openRemoteSession(
+     seedSnapshotProjections(snapshot)
+     cwd = snapshot.header.cwd ?? ''
+     cursor = snapshot.cursor
+-    history = translator.translateReplay(snapshot.records.map((record) => record.event as SessionEvent))
++    const records = snapshot.records.map((record) => record.event as SessionEvent)
++    for (const event of records) {
++      if ((event as { readonly type?: string }).type === 'subagent/catalog') {
++        subagents.recordCatalogEvent((event as { readonly data?: unknown }).data)
++      }
++    }
++    history = translator.translateReplay(records)
+     status = 'idle'
+   }
+ 
+@@ -352,6 +472,9 @@ export async function openRemoteSession(
+     },
+   })
+   const snapshot = await opening
++  const initialSubagentEvents = subagents.bootstrap()
++  if (initialSubagentEvents.length > 0) history = [...history, ...initialSubagentEvents]
++  subagents.start()
+   // A question asked before this client attached lives only in the durable
+   // log: the Host forwards the answer waterfall live, with no replay, so this
+   // client can neither see nor answer it. The reminder rows ride the view
+@@ -772,6 +895,11 @@ export async function openRemoteSession(
+     },
+     subscribe(listener) {
+       listeners.add(listener)
++      subscribed = true
++      while (pendingSynthetic.length > 0) {
++        const pending = pendingSynthetic.shift() as { readonly events: readonly AgentEvent[]; readonly meta: AgentEventMeta }
++        for (const active of listeners) active(pending.events, pending.meta)
++      }
+       return () => listeners.delete(listener)
+     },
+     async submit(input: AgentInput, placement: SubmitPlacement) {
+@@ -812,8 +940,11 @@ export async function openRemoteSession(
+       unregisterApprovals()
+       unregisterQuestions()
+       unregisterRoute()
++      subagents.dispose()
++      const childDisposals = [...childStreams.values()].map((child) => child.dispose())
++      childStreams.clear()
+       listeners.clear()
+-      await stream.dispose()
++      await Promise.all([stream.dispose(), ...childDisposals])
+     },
+   }
+ 
+diff --git a/src/dsh-adapter/remote/subagents.ts b/src/dsh-adapter/remote/subagents.ts
+new file mode 100644
+index 0000000..d863285
+--- /dev/null
++++ b/src/dsh-adapter/remote/subagents.ts
+@@ -0,0 +1,374 @@
++/**
++ * Subagent roster and status for a remote DSH session.
++ *
++ * The Host owns the child sessions, but the remote client has no in-process
++ * DSH extension to translate them. Their facts are already on the wire:
++ *
++ * - the parent Session's `subagentCatalog` projection (and durable
++ *   `subagent/catalog` events) names every direct child;
++ * - each live child's `subagentTiming` projection reports its open turn or
++ *   latest closed turn, and `modelSelection` names its model;
++ * - a child's own `session/follow` stream carries its assistant and tool
++ *   traffic, which this module's owner attaches to the matching lane.
++ *
++ * This tracker turns those facts into the neutral `subagent.start/progress/end`
++ * Agent Events the shared activity projection already consumes, so Ctrl+A and
++ * the Subagents panel work the same way they do for a local DSH session.
++ */
++import type { AgentEvent } from '../../agent/events.js'
++import type { ModelSelectionProjection, RemoteProjections } from './projections.js'
++
++/** One child as published by the parent catalog (projection or durable event). */
++interface CatalogEntry {
++  readonly id: string
++  readonly createdAt: number
++  readonly mode: 'one-shot' | 'continuable' | 'external' | 'unknown'
++  readonly label?: string
++  readonly name?: string
++}
++
++/** Subset of the Host's `subagentTiming` projection this client reads. */
++interface SubagentTiming {
++  readonly settledMs?: number
++  readonly active?: { readonly since: number; readonly through?: number }
++  readonly lastTurnCompleted?: boolean
++  readonly lastTurnEndedAt?: number
++}
++
++/** Subset of the Host's `subagent` identity projection used as a label fallback. */
++interface IdentityProjection {
++  readonly mode?: string
++  readonly label?: string
++}
++
++type Phase = 'unknown' | 'running' | 'settled'
++
++interface ChildState {
++  readonly entry: CatalogEntry
++  phase: Phase
++  description: string
++  model?: string
++  sawTiming: boolean
++  unsubProjection?: () => void
++}
++
++export interface RemoteSubagentTrackerOptions {
++  readonly parentSessionId: string
++  readonly projections: RemoteProjections
++  /** Deliver synthetic neutral events to the session's subscribers. */
++  readonly emit: (events: readonly AgentEvent[]) => void
++  /** Open (idempotently) the child session's follow stream. */
++  readonly ensureStream: (
++    childSessionId: string,
++    mode: 'one-shot' | 'continuable' | 'unknown',
++  ) => void
++}
++
++export interface RemoteSubagentTracker {
++  /** Record a durable `subagent/catalog` event (snapshot or live). */
++  recordCatalogEvent(data: unknown): void
++  /**
++   * Merge the parent catalog projection, build the initial history events,
++   * and return them for the session's replay seed.
++   */
++  bootstrap(): readonly AgentEvent[]
++  /** Subscribe to parent and child projections; open streams for live children. */
++  start(): void
++  dispose(): void
++}
++
++function asRecord(value: unknown): Record<string, unknown> | undefined {
++  return value !== null && typeof value === 'object' && !Array.isArray(value)
++    ? value as Record<string, unknown>
++    : undefined
++}
++
++function normalizeEntry(value: unknown): CatalogEntry | undefined {
++  const row = asRecord(value)
++  if (row === undefined) return undefined
++  const id = typeof row.id === 'string' && row.id !== ''
++    ? row.id
++    : typeof row.childId === 'string' && row.childId !== ''
++      ? row.childId
++      : undefined
++  const createdAt = typeof row.createdAt === 'number'
++    ? row.createdAt
++    : typeof row.childCreatedAt === 'number'
++      ? row.childCreatedAt
++      : undefined
++  if (id === undefined || createdAt === undefined) return undefined
++  const rawMode = row.mode
++  const mode: CatalogEntry['mode'] = rawMode === 'one-shot' || rawMode === 'continuable' || rawMode === 'external' || rawMode === 'unknown'
++    ? rawMode
++    : 'unknown'
++  const label = typeof row.label === 'string' && row.label !== '' ? row.label : undefined
++  const name = typeof row.name === 'string' && row.name !== '' ? row.name : undefined
++  return {
++    id,
++    createdAt,
++    mode,
++    ...(label === undefined ? {} : { label }),
++    ...(name === undefined ? {} : { name }),
++  }
++}
++
++function mergeEntry(current: CatalogEntry | undefined, next: CatalogEntry): CatalogEntry {
++  if (current === undefined) return next
++  const label = next.label ?? current.label
++  const name = next.name ?? current.name
++  return {
++    id: next.id,
++    createdAt: current.createdAt,
++    mode: current.mode === 'unknown' ? next.mode : current.mode,
++    ...(label === undefined ? {} : { label }),
++    ...(name === undefined ? {} : { name }),
++  }
++}
++
++function readCatalog(projections: RemoteProjections, parentSessionId: string): CatalogEntry[] {
++  const raw = projections.get<unknown>(parentSessionId, 'subagentCatalog')
++  if (!Array.isArray(raw)) return []
++  return raw.flatMap((row) => {
++    const entry = normalizeEntry(row)
++    return entry === undefined ? [] : [entry]
++  })
++}
++
++function readTiming(projections: RemoteProjections, childSessionId: string): SubagentTiming | undefined {
++  const raw = asRecord(projections.get<unknown>(childSessionId, 'subagentTiming'))
++  if (raw === undefined) return undefined
++  const activeRow = asRecord(raw.active)
++  const active = activeRow !== undefined && typeof activeRow.since === 'number'
++    ? {
++        since: activeRow.since,
++        ...(typeof activeRow.through === 'number' ? { through: activeRow.through } : {}),
++      }
++    : undefined
++  return {
++    ...(typeof raw.settledMs === 'number' ? { settledMs: raw.settledMs } : {}),
++    ...(active === undefined ? {} : { active }),
++    ...(typeof raw.lastTurnCompleted === 'boolean' ? { lastTurnCompleted: raw.lastTurnCompleted } : {}),
++    ...(typeof raw.lastTurnEndedAt === 'number' ? { lastTurnEndedAt: raw.lastTurnEndedAt } : {}),
++  }
++}
++
++function readModel(projections: RemoteProjections, childSessionId: string): string | undefined {
++  const projection = projections.get<ModelSelectionProjection>(childSessionId, 'modelSelection')
++  const selected = projection?.next ?? projection?.lastUsed
++  return selected !== null && selected !== undefined && typeof selected.model === 'string' && selected.model !== ''
++    ? selected.model
++    : undefined
++}
++
++function readIdentityLabel(projections: RemoteProjections, childSessionId: string): string | undefined {
++  const identity = projections.get<IdentityProjection | null>(childSessionId, 'subagent')
++  return identity !== null && identity !== undefined && typeof identity.label === 'string' && identity.label !== ''
++    ? identity.label
++    : undefined
++}
++
++/** Catalog modes map onto the direct-subagent address's narrower mode union. */
++function addressModeOf(entry: CatalogEntry): 'one-shot' | 'continuable' | 'unknown' {
++  return entry.mode === 'one-shot' || entry.mode === 'continuable' ? entry.mode : 'unknown'
++}
++
++/**
++ * Build the roster/status tracker for one remote parent session.
++ * @param options - parent identity, projection fold, event sink, and child stream opener.
++ * @returns the tracker consumed by `remote/session.ts`.
++ */
++export function createRemoteSubagents(options: RemoteSubagentTrackerOptions): RemoteSubagentTracker {
++  const { parentSessionId, projections, emit, ensureStream } = options
++  const recorded = new Map<string, CatalogEntry>()
++  const children = new Map<string, ChildState>()
++  let started = false
++  let disposed = false
++  let unsubParent: (() => void) | undefined
++
++  const descriptionOf = (entry: CatalogEntry): string =>
++    entry.label ?? readIdentityLabel(projections, entry.id) ?? entry.name ?? ''
++
++  const childState = (entry: CatalogEntry): ChildState => {
++    const model = readModel(projections, entry.id)
++    return {
++      entry,
++      phase: 'unknown',
++      description: descriptionOf(entry),
++      ...(model === undefined ? {} : { model }),
++      sawTiming: false,
++    }
++  }
++
++  const startEvent = (child: ChildState, time: number): AgentEvent => ({
++    type: 'subagent.start',
++    agentId: child.entry.id,
++    // The child's own lane: events from its follow stream carry the same id as
++    // `parentCallId`, so the shared activity projection routes them to this row.
++    parentCallId: child.entry.id,
++    parentAgentId: parentSessionId,
++    description: child.description,
++    background: false,
++    ...(child.model === undefined ? {} : { model: child.model }),
++    time,
++  })
++
++  const endEvent = (child: ChildState, status: 'completed' | 'failed' | 'cancelled' | 'unknown', time: number): AgentEvent => ({
++    type: 'subagent.end',
++    agentId: child.entry.id,
++    status,
++    time,
++  })
++
++  const emitEvent = (event: AgentEvent): void => {
++    if (!disposed) emit([event])
++  }
++
++  const subscribeChild = (child: ChildState): void => {
++    if (child.unsubProjection !== undefined || child.entry.mode === 'external' || disposed) return
++    child.unsubProjection = projections.subscribe(child.entry.id, () => {
++      syncChild(child)
++    })
++  }
++
++  const syncChild = (child: ChildState): void => {
++    if (disposed || child.entry.mode === 'external') return
++    const timing = readTiming(projections, child.entry.id)
++    if (timing === undefined) {
++      if (child.sawTiming && child.phase === 'running') {
++        child.phase = 'unknown'
++        emitEvent(endEvent(child, 'unknown', Date.now()))
++      }
++      return
++    }
++    child.sawTiming = true
++    if (timing.active !== undefined) {
++      if (child.phase !== 'running') {
++        child.model = readModel(projections, child.entry.id) ?? child.model
++        child.phase = 'running'
++        emitEvent(startEvent(child, timing.active.since ?? Date.now()))
++        ensureStream(child.entry.id, addressModeOf(child.entry))
++      }
++      return
++    }
++    if (timing.lastTurnEndedAt !== undefined && (child.phase === 'running' || child.phase === 'unknown')) {
++      const status = timing.lastTurnCompleted === false ? 'failed' : 'completed'
++      child.phase = 'settled'
++      emitEvent(endEvent(child, status, timing.lastTurnEndedAt))
++    }
++  }
++
++  const discoverLive = (entry: CatalogEntry): void => {
++    if (disposed || children.has(entry.id)) return
++    const child = childState(entry)
++    children.set(entry.id, child)
++    subscribeChild(child)
++    if (entry.mode === 'external') {
++      child.phase = 'settled'
++      emitEvent(startEvent(child, entry.createdAt))
++      emitEvent(endEvent(child, 'unknown', entry.createdAt))
++      return
++    }
++    const timing = readTiming(projections, entry.id)
++    if (timing?.active !== undefined) {
++      child.sawTiming = true
++      child.model = readModel(projections, entry.id) ?? child.model
++      child.phase = 'running'
++      emitEvent(startEvent(child, timing.active.since ?? entry.createdAt))
++      ensureStream(entry.id, addressModeOf(entry))
++      return
++    }
++    if (timing?.lastTurnEndedAt !== undefined) {
++      child.sawTiming = true
++      child.phase = 'settled'
++      emitEvent(startEvent(child, entry.createdAt))
++      emitEvent(endEvent(child, timing.lastTurnCompleted === false ? 'failed' : 'completed', timing.lastTurnEndedAt))
++      return
++    }
++    // A live catalog arrival is a child created while this client is attached:
++    // it is starting now even before its first timing projection lands.
++    child.phase = 'running'
++    emitEvent(startEvent(child, entry.createdAt))
++    ensureStream(entry.id, addressModeOf(entry))
++  }
++
++  const syncCatalog = (): void => {
++    if (disposed) return
++    for (const entry of readCatalog(projections, parentSessionId)) {
++      const current = recorded.get(entry.id)
++      recorded.set(entry.id, mergeEntry(current, entry))
++      if (!children.has(entry.id)) discoverLive(recorded.get(entry.id) as CatalogEntry)
++    }
++  }
++
++  return {
++    recordCatalogEvent(data) {
++      if (disposed) return
++      const entry = normalizeEntry(data)
++      if (entry === undefined) return
++      const current = recorded.get(entry.id)
++      const merged = mergeEntry(current, entry)
++      recorded.set(entry.id, merged)
++      if (started && !children.has(entry.id)) discoverLive(merged)
++    },
++    bootstrap() {
++      for (const entry of readCatalog(projections, parentSessionId)) {
++        recorded.set(entry.id, mergeEntry(recorded.get(entry.id), entry))
++      }
++      const events: AgentEvent[] = []
++      const ordered = [...recorded.values()].sort((left, right) => left.createdAt - right.createdAt)
++      for (const entry of ordered) {
++        if (children.has(entry.id)) continue
++        const child = childState(entry)
++        children.set(entry.id, child)
++        const timing = readTiming(projections, entry.id)
++        if (entry.mode === 'external') {
++          events.push(startEvent(child, entry.createdAt), endEvent(child, 'unknown', entry.createdAt))
++          continue
++        }
++        if (timing?.active !== undefined) {
++          child.sawTiming = true
++          child.model = readModel(projections, entry.id) ?? child.model
++          child.phase = 'running'
++          events.push(startEvent(child, timing.active.since ?? entry.createdAt))
++          continue
++        }
++        if (timing?.lastTurnEndedAt !== undefined) {
++          child.sawTiming = true
++          child.phase = 'settled'
++          events.push(
++            startEvent(child, entry.createdAt),
++            endEvent(child, timing.lastTurnCompleted === false ? 'failed' : 'completed', timing.lastTurnEndedAt),
++          )
++          continue
++        }
++        child.phase = 'unknown'
++        events.push(startEvent(child, entry.createdAt), endEvent(child, 'unknown', entry.createdAt))
++      }
++      return events
++    },
++    start() {
++      if (started || disposed) return
++      started = true
++      unsubParent = projections.subscribe(parentSessionId, () => {
++        syncCatalog()
++      })
++      syncCatalog()
++      for (const child of children.values()) {
++        subscribeChild(child)
++        syncChild(child)
++        if (child.phase === 'running') ensureStream(child.entry.id, addressModeOf(child.entry))
++      }
++    },
++    dispose() {
++      if (disposed) return
++      disposed = true
++      unsubParent?.()
++      for (const child of children.values()) {
++        child.unsubProjection?.()
++        child.unsubProjection = undefined
++      }
++      children.clear()
++      recorded.clear()
++    },
++  }
++}

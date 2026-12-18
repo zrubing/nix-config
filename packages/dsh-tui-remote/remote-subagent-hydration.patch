@@ -1,0 +1,1029 @@
+diff --git a/scripts/verify-agent-view-ui.tsx b/scripts/verify-agent-view-ui.tsx
+index e6e7308..f0a212d 100644
+--- a/scripts/verify-agent-view-ui.tsx
++++ b/scripts/verify-agent-view-ui.tsx
+@@ -534,6 +534,28 @@ console.log('--- S8: detail messages page + view action ---')
+   )
+ }
+ 
++// ── S8b: catalog-only historical child ────────────────────────────────────
++console.log('--- S8b: historical unknown detail ---')
++{
++  let hydrated = 0
++  await withTerminal(
++    () => React.createElement(SubagentDetailScene, {
++      subagent: makeSubagent({ status: 'unknown', startedAt: NOW, completedAt: NOW }),
++      onBack: () => {},
++      onHydrate: (id: string) => { hydrated += id === 'agent-child-0001' ? 1 : 0 },
++    }),
++    async frame => {
++      await settled(() => frame.screen().includes('Summary') && frame.screen().includes(t('subagent-history-unloaded')))
++      const screen = frame.screen()
++      check('S8b opening an unknown child requests hydration', await settled(() => hydrated === 1), 'hydrated=' + hydrated)
++      check('S8b unknown detail fabricates no 0ms/Completed/0 tools/default',
++        !screen.includes('0ms') && !screen.includes('Completed') && !screen.includes('0 tools') && !screen.includes('default'), screen)
++      check('S8b unknown detail shows history label and placeholders',
++        screen.includes('history') && screen.includes('—') && !screen.includes('No summary yet'), screen)
++    },
++  )
++}
++
+ // Failure acknowledgement is tied to a rendered target, including hidden panels.
+ for (const visible of [false, true]) {
+   let read = 0
+diff --git a/scripts/verify-remote-subagents.ts b/scripts/verify-remote-subagents.ts
+index 0161b04..eef5c8e 100644
+--- a/scripts/verify-remote-subagents.ts
++++ b/scripts/verify-remote-subagents.ts
+@@ -201,6 +201,170 @@ const catalog = [{ id: CHILD, createdAt: 1000, mode: 'continuable', label: 'revi
+   tracker.dispose()
+ }
+ 
++// 5. Historical child hydration: durable projections + recent log fill the
++//    same subagent state the live path feeds, exactly once.
++{
++  const fake = fakeProjections()
++  fake.set(PARENT, 'subagentCatalog', catalog)
++  const emitted: AgentEvent[][] = []
++  const streams: string[] = []
++  let loads = 0
++  const tracker = createRemoteSubagents({
++    parentSessionId: PARENT,
++    projections: fake.projections,
++    emit: events => emitted.push([...events]),
++    ensureStream: (id, mode) => streams.push(`${id}:${mode}`),
++    loadHistory: async (id, mode) => {
++      loads += 1
++      check('hydrate asks for the catalog child with its address mode', id === CHILD && mode === 'continuable')
++      return {
++        projections: {
++          subagentTiming: { settledMs: 566560, lastTurnCompleted: false, lastTurnEndedAt: 2000 },
++          modelSelection: { lastUsed: null, next: { provider: 'openai', model: 'gpt-test' } },
++          tokenUsage: { uncachedInputTokens: 100, outputTokens: 20, cacheReadTokens: 50, cacheWriteTokens: 0 },
++        },
++        events: [
++          { type: 'tool.call', seq: 1, turn: 1, step: 1, callId: 'call-1', name: 'bash', argsJson: '{}', time: 1100 },
++          { type: 'tool.result', seq: 2, turn: 1, step: 1, callId: 'call-1', isError: false, time: 1200, content: [], text: 'ok' },
++          { type: 'assistant.message', seq: 3, anchor: 'a1', turn: 1, step: 1, attemptId: 'attempt-1', time: 1300, blocks: [{ type: 'text', text: 'partial findings' }], canonical: true },
++          { type: 'turn.end', turn: 1, reason: { kind: 'error', message: 'Upstream HTTP/2 stream failed' }, time: 2000 },
++        ],
++        hasMore: false,
++        eventsLoaded: true,
++      }
++    },
++  })
++  const initial = tracker.bootstrap()
++  tracker.start()
++  check('historical child remains unknown before hydration',
++    initial.length === 2 && initial[1]?.type === 'subagent.end' && initial[1].status === 'unknown')
++  await tracker.hydrate(CHILD)
++  check('hydrate emits one batch: start, lane events, failed end',
++    emitted.length === 1
++    && emitted[0]?.map(event => event.type).join(',') === 'subagent.start,tool.call,tool.result,assistant.message,subagent.end',
++    JSON.stringify(emitted))
++  const batch = emitted[0] ?? []
++  const start = batch[0]
++  check('hydrated start carries the persisted model and catalog time',
++    start?.type === 'subagent.start' && start.model === 'gpt-test' && start.time === 1000,
++    JSON.stringify(start))
++  check('hydrated lane events carry the child id as parentCallId',
++    batch.slice(1, 4).every(event => 'parentCallId' in event && event.parentCallId === CHILD))
++  const end = batch.at(-1)
++  check('hydrated end carries failed status, error summary, timing and token usage',
++    end?.type === 'subagent.end'
++    && end.status === 'failed'
++    && end.time === 2000
++    && end.summary === 'Upstream HTTP/2 stream failed'
++    && end.usage?.input === 150
++    && end.usage?.output === 20
++    && end.usage?.total === 170
++    && end.usage?.durationMs === 566560
++    && end.usage?.toolUses === 1,
++    JSON.stringify(end))
++  await tracker.hydrate(CHILD)
++  await tracker.hydrate(CHILD)
++  check('hydrate is idempotent and never opens a live stream for a settled child',
++    loads === 1 && emitted.length === 1 && streams.length === 0)
++  tracker.dispose()
++}
++
++// 6. Projection-only hydration still fills status/model/tokens/duration.
++{
++  const fake = fakeProjections()
++  fake.set(PARENT, 'subagentCatalog', catalog)
++  const emitted: AgentEvent[][] = []
++  const tracker = createRemoteSubagents({
++    parentSessionId: PARENT,
++    projections: fake.projections,
++    emit: events => emitted.push([...events]),
++    ensureStream: () => undefined,
++    loadHistory: async () => ({
++      projections: {
++        subagentTiming: { settledMs: 900, lastTurnCompleted: true, lastTurnEndedAt: 3000 },
++        modelSelection: { lastUsed: { provider: 'openai', model: 'gpt-test' }, next: null },
++        tokenUsage: { uncachedInputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
++      },
++      events: [],
++      hasMore: false,
++      eventsLoaded: false,
++    }),
++  })
++  tracker.bootstrap()
++  tracker.start()
++  await tracker.hydrate(CHILD)
++  const batch = emitted[0] ?? []
++  const end = batch.at(-1)
++  check('projection-only hydrate emits completed end with model and usage',
++    batch.map(event => event.type).join(',') === 'subagent.start,subagent.end'
++    && end?.type === 'subagent.end'
++    && end.status === 'completed'
++    && end.time === 3000
++    && end.usage?.input === 10
++    && end.usage?.output === 5
++    && end.usage?.total === 15
++    && end.usage?.durationMs === 900
++    && end.usage?.toolUses === undefined,
++    JSON.stringify(batch))
++  tracker.dispose()
++}
++
++// 7. Hydration that finds a child running opens the live stream instead of
++//    replaying its snapshot as a settled end; a failed read leaves it unknown.
++{
++  const fake = fakeProjections()
++  fake.set(PARENT, 'subagentCatalog', catalog)
++  const emitted: AgentEvent[][] = []
++  const streams: string[] = []
++  let mode: 'active' | 'fail' = 'active'
++  const tracker = createRemoteSubagents({
++    parentSessionId: PARENT,
++    projections: fake.projections,
++    emit: events => emitted.push([...events]),
++    ensureStream: (id, modeOf) => streams.push(`${id}:${modeOf}`),
++    loadHistory: async () => {
++      if (mode === 'fail') throw new Error('offline')
++      return {
++        projections: {
++          subagentTiming: { settledMs: 0, active: { since: 5000, through: 5100 } },
++          modelSelection: { lastUsed: null, next: { provider: 'openai', model: 'gpt-test' } },
++        },
++        events: [],
++        hasMore: false,
++        eventsLoaded: false,
++      }
++    },
++  })
++  tracker.bootstrap()
++  tracker.start()
++  await tracker.hydrate(CHILD)
++  check('hydrate finding an active child emits running start and opens its stream',
++    emitted.length === 1 && emitted[0]?.[0]?.type === 'subagent.start'
++    && emitted[0][0].time === 5000 && emitted[0][0].model === 'gpt-test'
++    && streams.length === 1 && streams[0] === `${CHILD}:continuable`,
++    JSON.stringify({ emitted, streams }))
++  tracker.dispose()
++  const fake2 = fakeProjections()
++  fake2.set(PARENT, 'subagentCatalog', catalog)
++  const emitted2: AgentEvent[][] = []
++  const failing = createRemoteSubagents({
++    parentSessionId: PARENT,
++    projections: fake2.projections,
++    emit: events => emitted2.push([...events]),
++    ensureStream: () => undefined,
++    loadHistory: async () => {
++      if (mode === 'fail') throw new Error('offline')
++      return undefined
++    },
++  })
++  mode = 'fail'
++  failing.bootstrap()
++  failing.start()
++  await failing.hydrate(CHILD)
++  check('a failed hydrate read emits nothing and does not throw', emitted2.length === 0)
++  failing.dispose()
++}
++
+ if (failed > 0) {
+   console.error(`\nremote subagents gate: ${failed} check(s) failed`)
+   process.exit(1)
+diff --git a/src/adapter/channel/ui.ts b/src/adapter/channel/ui.ts
+index 2bbcbd3..8b3ee29 100644
+--- a/src/adapter/channel/ui.ts
++++ b/src/adapter/channel/ui.ts
+@@ -87,11 +87,16 @@ export function createChannelUi(channel: ChannelUi, mode: AdapterMode, lease: Ch
+         if (key === 'subagentControl') {
+           const control = channel.subagentControl
+           const projected = methods(control, { interrupt: 'mutate' } as Readonly<Record<keyof typeof control, HostEffectClass>>)
++          const hydrate = control.hydrate
+           const history = control.history
+-          // The transcript read is an optional capability (Claude only): the
+-          // method's absence is the signal the detail scene reads.
+-          if (history === undefined) return projected
+-          return Object.freeze({ ...projected, history: (id: string, window?: import('../../agent/capabilities.js').SubagentTranscriptWindow) => { check('read-only'); return history.call(control, id, window) } })
++          // Both hydrate and history are optional read-only capabilities
++          // (remote DSH / Claude): their absence is the signal the scenes read.
++          if (hydrate === undefined && history === undefined) return projected
++          return Object.freeze({
++            ...projected,
++            ...(hydrate === undefined ? {} : { hydrate: (id: string) => { check('read-only'); hydrate.call(control, id) } }),
++            ...(history === undefined ? {} : { history: (id: string, window?: import('../../agent/capabilities.js').SubagentTranscriptWindow) => { check('read-only'); return history.call(control, id, window) } }),
++          })
+         }
+         if (key === 'jobControl') {
+           const control = channel.jobControl as ChannelUi['jobControl'] | undefined
+diff --git a/src/adapter/ports/channel-view.ts b/src/adapter/ports/channel-view.ts
+index c37f2f9..87ce7ab 100644
+--- a/src/adapter/ports/channel-view.ts
++++ b/src/adapter/ports/channel-view.ts
+@@ -728,6 +728,9 @@ export interface PendingMessage {
+ export type SubagentTranscriptView = import('../../agent/capabilities.js').SubagentTranscriptPage
+ export interface SubagentControl {
+   interrupt(agentId: string): boolean
++  /** Load a historical child's durable details on demand. Absent when the
++   *  backend already supplied its child state at bind time. */
++  hydrate?(agentId: string): void
+   /** The child's full transcript source (Claude's on-disk child lane, or
+    *  the DSH child's own session log when the composition serves session
+    *  persistence). Absent = no transcript source: the transcript UI is not
+diff --git a/src/agent/capabilities.ts b/src/agent/capabilities.ts
+index 4273a5d..5728a5d 100644
+--- a/src/agent/capabilities.ts
++++ b/src/agent/capabilities.ts
+@@ -312,7 +312,12 @@ export interface SessionCapabilities {
+   /** Subagents: stop one by the id the channel knows it by, or read one
+    *  child's own transcript from the durable store. */
+   readonly subagents?: {
+-    interrupt(agentId: string): Promise<boolean>
++    /** Stop one child. Absent when this backend cannot address it. */
++    interrupt?(agentId: string): Promise<boolean>
++    /** Load a child's persisted projections and recent log after bind when the
++     *  backend's live event stream did not carry its earlier history. The
++     *  resulting state arrives as ordinary subagent events; idempotent. */
++    hydrate?(agentId: string): void
+     /** The child's own full transcript from the backend's durable store
+      *  (Claude: getSubagentMessages through the replay translator into
+      *  AgentEvents). Absent = the backend has no transcript data source;
+diff --git a/src/components/SubagentCard.tsx b/src/components/SubagentCard.tsx
+index 970ee02..6a85550 100644
+--- a/src/components/SubagentCard.tsx
++++ b/src/components/SubagentCard.tsx
+@@ -39,14 +39,18 @@ export function SubagentCard({ subagent, focused, onClick, variant = 'default',
+     ? teamMember.status === 'running'
+     : subagent.status === 'running' || subagent.status === 'starting'
+   const [clockRef] = useAnimationFrame(running ? 1000 : null)
++  const historicalUnknown = subagent.status === 'unknown'
+   // Unknown rows have no completion time, so they do not get a fabricated duration.
+   const elapsed = running
+     ? Date.now() - subagent.startedAt
++    : historicalUnknown ? undefined
+     : subagent.completedAt !== undefined ? subagent.completedAt - subagent.startedAt : undefined
+   // Prefer backend-reported totals; fall back to the locally observed records.
+   const toolsCount = subagent.reportedToolUses ?? subagent.toolCalls.length
++  const toolsKnown = subagent.reportedToolUses !== undefined || subagent.toolCalls.length > 0 || !historicalUnknown
+   const shownDuration = subagent.reportedDurationMs ?? elapsed
+   const total = subagent.tokens?.total ?? ((subagent.tokens?.input ?? 0) + (subagent.tokens?.output ?? 0) || 0)
++  const modelLabel = subagent.model ?? subagent.provider ?? (historicalUnknown ? undefined : 'default')
+   // Mouse affordance: clickable cards tint on hover; the keyboard-focused
+   // card keeps its brand-color header (no double highlight).
+   const [hovered, setHovered] = useState(false)
+@@ -71,10 +75,10 @@ export function SubagentCard({ subagent, focused, onClick, variant = 'default',
+     ? jobOutputRows(subagent.output.map(text => ({ text })), Math.max(1, columns - 5), 2)
+     : []
+   const metaParts: string[] = []
+-  if (columns >= 56) metaParts.push(subagent.model ?? subagent.provider ?? 'default')
++  if (columns >= 56 && modelLabel !== undefined) metaParts.push(modelLabel)
+   if (shownDuration !== undefined) metaParts.push(formatDuration(shownDuration))
+   if (columns >= 44) metaParts.push(`${total || '—'} tok`)
+-  if (columns >= 34 && (!panelMode || toolsCount > 0)) metaParts.push(`${toolsCount} tools`)
++  if (columns >= 34 && (!panelMode || toolsCount > 0) && toolsKnown) metaParts.push(`${toolsCount} tools`)
+   const meta = metaParts.join(' · ')
+   const panelMeta = [
+     subagent.model ?? subagent.provider,
+diff --git a/src/components/SubagentDetailScene.tsx b/src/components/SubagentDetailScene.tsx
+index 39adb00..d096614 100644
+--- a/src/components/SubagentDetailScene.tsx
++++ b/src/components/SubagentDetailScene.tsx
+@@ -48,6 +48,18 @@ function statusGlyph(status: SubagentState['status']): { glyph: string; color: k
+   return { glyph: minimalUi ? '·' : '🟡', color: minimalUi ? undefined : 'warning', label: 'running' }
+ }
+ 
++/** A catalog-only historical child has no loaded projections yet: its
++ *  display fields are unknown, not zero/default. */
++function isUnknownHistory(subagent: SubagentState): boolean {
++  return subagent.status === 'unknown'
++}
++function modelLabelOf(subagent: SubagentState): string {
++  return subagent.model ?? subagent.provider ?? (isUnknownHistory(subagent) ? '—' : 'default')
++}
++function toolsKnownOf(subagent: SubagentState): boolean {
++  return subagent.reportedToolUses !== undefined || subagent.toolCalls.length > 0 || !isUnknownHistory(subagent)
++}
++
+ const PAGES_WITHOUT_TRANSCRIPT = ['summary', 'output', 'tools'] as const
+ const PAGES_WITH_TRANSCRIPT = ['summary', 'output', 'transcript', 'tools'] as const
+ type DetailPage = (typeof PAGES_WITH_TRANSCRIPT)[number] | 'messages'
+@@ -76,7 +88,7 @@ function StatGrid({ subagent, totalTokens, elapsed, statusLabel, statusColor }:
+         <Text color={statusColor}>{statusLabel}</Text>
+       </StatRow>
+       <StatRow label={t('subagent-model')}>
+-        <Text>{subagent.model ?? subagent.provider ?? 'default'}</Text>
++        <Text>{modelLabelOf(subagent)}</Text>
+       </StatRow>
+       <StatRow label={t('subagent-duration')}>
+         <Text>{elapsed !== undefined ? formatDuration(elapsed) : '—'}</Text>
+@@ -85,7 +97,7 @@ function StatGrid({ subagent, totalTokens, elapsed, statusLabel, statusColor }:
+         <Text>{totalTokens || '—'}{subagent.tokens?.input !== undefined ? ` (in ${subagent.tokens.input} · out ${subagent.tokens.output ?? 0})` : ''}</Text>
+       </StatRow>
+       <StatRow label={t('subagent-tools')}>
+-        <Text>{subagent.reportedToolUses ?? subagent.toolCalls.length}</Text>
++        <Text>{toolsKnownOf(subagent) ? (subagent.reportedToolUses ?? subagent.toolCalls.length) : '—'}</Text>
+       </StatRow>
+       {subagent.lastTool !== undefined && (
+         <StatRow label={t('subagent-last-tool')}>
+@@ -95,7 +107,7 @@ function StatGrid({ subagent, totalTokens, elapsed, statusLabel, statusColor }:
+       <StatRow label={t('subagent-started')}>
+         <Text>{formatTimestamp(subagent.startedAt)}</Text>
+       </StatRow>
+-      {subagent.completedAt !== undefined && (
++      {subagent.status !== 'unknown' && subagent.completedAt !== undefined && (
+         <StatRow label={t('subagent-completed')}>
+           <Text>{formatTimestamp(subagent.completedAt)}</Text>
+         </StatRow>
+@@ -177,6 +189,8 @@ export interface SubagentDetailSceneProps {
+   onFailureRead?: (subagent: SubagentState) => void
+   onBack: () => void
+   onInterrupt?: (agentId: string) => void
++  /** Load durable details for a catalog-only historical child when opened. */
++  onHydrate?: (agentId: string) => void
+   /** The child's full transcript (`subagentControl.history`). Absent = no
+    *  transcript source for this session: no Transcript page, and the
+    *  output tail keeps its retained-range note. */
+@@ -207,6 +221,7 @@ export function SubagentDetailScene({
+   onFailureRead,
+   onBack,
+   onInterrupt,
++  onHydrate,
+   loadTranscript,
+   onOpenView,
+   messages = [],
+@@ -218,6 +233,15 @@ export function SubagentDetailScene({
+   React.useEffect(() => {
+     if (visible && subagent.status === 'failed') onFailureRead?.(subagent)
+   }, [visible, subagent, onFailureRead])
++  const onHydrateRef = React.useRef(onHydrate)
++  onHydrateRef.current = onHydrate
++  const hydratedAgentRef = React.useRef<string | null>(null)
++  React.useEffect(() => {
++    if (!visible || subagent.status === 'running' || subagent.status === 'starting') return
++    if (hydratedAgentRef.current === subagent.agentId) return
++    hydratedAgentRef.current = subagent.agentId
++    onHydrateRef.current?.(subagent.agentId)
++  }, [visible, subagent.agentId, subagent.status])
+   const panelMode = variant === 'panel'
+   const scrollRef = React.useRef<ScrollBoxHandle | null>(null)
+   const { rows, columns } = useTerminalSize()
+@@ -258,15 +282,18 @@ export function SubagentDetailScene({
+   }, [])
+ 
+   const isRunning = subagent.status === 'running' || subagent.status === 'starting'
++  const historicalUnknown = isUnknownHistory(subagent)
+   // Only a live run ticks; discovered history (`unknown`) shows no duration.
+   const elapsed = isRunning
+     ? Date.now() - subagent.startedAt
++    : historicalUnknown ? undefined
+     : subagent.completedAt !== undefined ? subagent.completedAt - subagent.startedAt : undefined
+   const info = statusGlyph(subagent.status)
+   const totalTokens = subagent.tokens?.total ?? ((subagent.tokens?.input ?? 0) + (subagent.tokens?.output ?? 0) || 0)
+   // The backend's own counts win over the locally kept records (a missed
+   // lane frame must not undercount); no report → the local records.
+   const toolsCount = subagent.reportedToolUses ?? subagent.toolCalls.length
++  const toolsKnown = toolsKnownOf(subagent)
+   const shownDuration = subagent.reportedDurationMs ?? elapsed
+   const pageIndex = pages.indexOf(activePage)
+ 
+@@ -530,12 +557,12 @@ export function SubagentDetailScene({
+         <ExitButton onClick={onBack} />
+       </Box>
+       <Text>
+-        <Text>{subagent.model ?? subagent.provider ?? 'default'}</Text>
+-        <Text dimColor>{shownDuration !== undefined ? ` · ${formatDuration(shownDuration)} · ` : ' · '}{totalTokens || '—'} tok · {toolsCount} tools</Text>
++        <Text>{modelLabelOf(subagent)}</Text>
++        <Text dimColor>{shownDuration !== undefined ? ` · ${formatDuration(shownDuration)} · ` : ' · '}{totalTokens || '—'} tok · {toolsKnown ? toolsCount : '—'} tools</Text>
+       </Text>
+       <Text dimColor>
+         {`${t('subagent-started')} ${formatTimestamp(subagent.startedAt)}`
+-        + (subagent.completedAt ? ` · ${t('subagent-completed')} ${formatTimestamp(subagent.completedAt)}` : '')}
++        + (!historicalUnknown && subagent.completedAt ? ` · ${t('subagent-completed')} ${formatTimestamp(subagent.completedAt)}` : '')}
+         {` · id ${subagent.agentId.slice(0, 8)}`}
+       </Text>
+       {subagent.error && (
+@@ -550,7 +577,7 @@ export function SubagentDetailScene({
+         {tab('output', subagent.outputEvents.length > 0 ? `${t('subagent-output-label')} ${subagent.outputEvents.length}` : t('subagent-output-label'))}
+         {/* 没有转录来源就没有这个页签 */}
+         {loadTranscript !== undefined && tab('transcript', t('subagent-tab-transcript'))}
+-        {tab('tools', toolsCount > 0 ? `${t('subagent-tools')} ${toolsCount}` : t('subagent-tools'))}
++        {tab('tools', toolsKnown && toolsCount > 0 ? `${t('subagent-tools')} ${toolsCount}` : t('subagent-tools'))}
+         {/* 消息流页：feed 非空才存在 */}
+         {messages.length > 0 && tab('messages', `${t('agent-messages-tab')} ${messages.length}`)}
+         <Text dimColor>{`  ${pageIndex + 1}/${pages.length}`}</Text>
+@@ -579,7 +606,7 @@ export function SubagentDetailScene({
+                 </Box>
+               )}
+               {!subagent.summary && (
+-                <Text dimColor>{isRunning ? t('subagent-no-output') : t('subagent-no-summary')}</Text>
++                <Text dimColor>{isRunning ? t('subagent-no-output') : historicalUnknown ? t('subagent-history-unloaded') : t('subagent-no-summary')}</Text>
+               )}
+             </Box>
+           )}
+diff --git a/src/components/sidePanel/builtinPanels.tsx b/src/components/sidePanel/builtinPanels.tsx
+index 7ddf5b5..6d98e72 100644
+--- a/src/components/sidePanel/builtinPanels.tsx
++++ b/src/components/sidePanel/builtinPanels.tsx
+@@ -217,6 +217,7 @@ function AgentsPanelAdapter({ focused, visible }: PanelProps): React.ReactNode {
+         visible={visible}
+         onBack={() => setRoute('dashboard')}
+         onInterrupt={(id: string) => channel.subagentControl?.interrupt(id)}
++        {...(channel.subagentControl?.hydrate === undefined ? {} : { onHydrate: channel.subagentControl.hydrate })}
+         {...(channel.subagentControl?.history === undefined ? {} : { loadTranscript: channel.subagentControl.history })}
+         onOpenView={() => agentViewStore.request(detail.agentId, 'agent-detail', true)}
+         messages={detailMessages}
+diff --git a/src/dsh-adapter/channel/core/compose.ts b/src/dsh-adapter/channel/core/compose.ts
+index 9f589f8..b35e2c7 100644
+--- a/src/dsh-adapter/channel/core/compose.ts
++++ b/src/dsh-adapter/channel/core/compose.ts
+@@ -374,15 +374,16 @@ export function createCoreChannel(
+   const team = options.team
+ 
+   /**
+-   * The subagent control for `session`: interrupt always; the transcript read
+-   * and messaging only while the session serves them. Rebuilt per adoption.
++   * The subagent control for `session`: interrupt and on-demand history
++   * hydration when the session serves them; the transcript read and messaging
++   * only while the session serves them. Rebuilt per adoption.
+    */
+   const subagentControlFor = (session: AgentSession): ChannelState['subagentControl'] => {
+     const messaging = session.capabilities.subagents?.messaging
+     return {
+       interrupt: agentId => {
+         const control = binding.session.capabilities.subagents
+-        if (control === undefined) { unavailable('agents'); return false }
++        if (control?.interrupt === undefined) { unavailable('agents'); return false }
+         const subagent = activity.subagent(agentId)
+         if (subagent === undefined || (subagent.status !== 'running' && subagent.status !== 'starting')) return false
+         void control.interrupt(subagent.agentId).then(stopped => {
+@@ -392,6 +393,11 @@ export function createCoreChannel(
+         })
+         return true
+       },
++      ...(session.capabilities.subagents?.hydrate === undefined ? {} : {
++        hydrate: (agentId: string): void => {
++          binding.session.capabilities.subagents?.hydrate?.(agentId)
++        },
++      }),
+       // The child transcript source exists only while the bound session's
+       // `subagents.history` capability does (Claude's store read; the DSH
+       // extension replaces this whole control with one backed by its own
+diff --git a/src/dsh-adapter/remote/approval-check.ts b/src/dsh-adapter/remote/approval-check.ts
+index 67f4431..4adc088 100644
+--- a/src/dsh-adapter/remote/approval-check.ts
++++ b/src/dsh-adapter/remote/approval-check.ts
+@@ -44,6 +44,8 @@ const session: SessionRemote = {
+   async cancel() { return { ok: true, value: { accepted: true } } },
+   async selectModel() { return { ok: true, value: { selected: { provider: 'p', model: 'm' } } } },
+   async prompt() { return { ok: true, value: { accepted: true } } },
++  async events() { return { ok: true, value: { cursor: 0, records: [], hasMore: false } } },
++  async projections() { return { ok: true, value: null } },
+ }
+ 
+ const remote = {
+diff --git a/src/dsh-adapter/remote/session.ts b/src/dsh-adapter/remote/session.ts
+index 90ef5ab..916402f 100644
+--- a/src/dsh-adapter/remote/session.ts
++++ b/src/dsh-adapter/remote/session.ts
+@@ -23,7 +23,7 @@ import type { RemoteCatalog } from './catalog.js'
+ import { openLiveStream, type LiveStream, type LiveStreamHost } from './live.js'
+ import { createRemotePermissionModes, type RemotePermissionCatalog } from './permissions.js'
+ import type { ModelSelectionProjection, RemoteProjections } from './projections.js'
+-import { createRemoteSubagents } from './subagents.js'
++import { createRemoteSubagents, mapChildLaneEvent, type RemoteSubagentHistory } from './subagents.js'
+ 
+ /** The `session/*` methods this adapter calls. */
+ export interface SessionRemote {
+@@ -41,6 +41,28 @@ export interface SessionRemote {
+      *  only durable events, so a turn appears whole when it settles. */
+     readonly assistantStream?: boolean
+   }, signal?: AbortSignal): RemoteStream<FollowFrame>
++  /** Read a bounded durable event page for one root or subagent address. */
++  events(request: {
++    readonly address:
++      | { readonly kind: 'session'; readonly sessionId: string }
++      | {
++          readonly kind: 'subagent'
++          readonly parentSessionId: string
++          readonly childSessionId: string
++          readonly mode: 'one-shot' | 'continuable' | 'unknown'
++        }
++    readonly maxMessages?: number
++  }, signal?: AbortSignal): Promise<RemoteResult<{
++    readonly cursor: number
++    readonly records: ReadonlyArray<{ readonly type: 'event'; readonly event: unknown }>
++    readonly hasMore: boolean
++  }>>
++  /** Read one Session's persisted projection block without activating it. */
++  projections(request: { readonly sessionId: string }, signal?: AbortSignal): Promise<RemoteResult<{
++    readonly kind?: string
++    readonly asOfSeq?: number
++    readonly values?: Readonly<Record<string, unknown>>
++  } | null>>
+   list(request: { readonly cursor?: string }): Promise<RemoteResult<{ readonly items: readonly RemoteSessionSummary[] }>>
+   rename(request: { readonly sessionId: string; readonly title: string }): Promise<RemoteResult<unknown>>
+   create(request: { readonly cwd?: string }): Promise<RemoteResult<{ readonly sessionId: string }>>
+@@ -265,24 +287,10 @@ export async function openRemoteSession(
+   }
+ 
+   const childStreams = new Map<string, LiveStream>()
+-  const laneEvent = (event: AgentEvent, childId: string): AgentEvent | undefined => {
+-    switch (event.type) {
+-      case 'assistant.attempt.start':
+-      case 'assistant.delta':
+-      case 'assistant.message':
+-      case 'tool.call':
+-      case 'tool.result':
+-      case 'tool.progress':
+-      case 'tool.output':
+-        return { ...event, parentCallId: childId }
+-      default:
+-        return undefined
+-    }
+-  }
+   const emitChildLane = (childId: string, events: readonly AgentEvent[], meta: AgentEventMeta): void => {
+     const lane: AgentEvent[] = []
+     for (const event of events) {
+-      const mapped = laneEvent(event, childId)
++      const mapped = mapChildLaneEvent(event, childId)
+       if (mapped !== undefined) lane.push(mapped)
+     }
+     emitSynthetic(lane, meta)
+@@ -353,6 +361,46 @@ export async function openRemoteSession(
+     projections,
+     emit: (events) => emitSynthetic(events, { replay: false }),
+     ensureStream: ensureChildStream,
++    loadHistory: async (childId, mode): Promise<RemoteSubagentHistory | undefined> => {
++      const address = {
++        kind: 'subagent',
++        parentSessionId: sessionId,
++        childSessionId: childId,
++        mode,
++      } as const
++      const [projectionResult, eventResult] = await Promise.allSettled([
++        sessions.projections({ sessionId: childId }),
++        sessions.events({ address, maxMessages: 200 }),
++      ])
++      let projectionValues: Readonly<Record<string, unknown>> | undefined
++      if (projectionResult.status === 'fulfilled' && projectionResult.value.ok) {
++        const value = projectionResult.value.value
++        if (value !== null && value !== undefined && typeof value.values === 'object' && value.values !== null) {
++          projectionValues = value.values
++        }
++      }
++      let events: readonly AgentEvent[] = []
++      let hasMore = false
++      let eventsLoaded = false
++      if (eventResult.status === 'fulfilled' && eventResult.value.ok && eventResult.value.value !== undefined) {
++        eventsLoaded = true
++        hasMore = eventResult.value.value.hasMore
++        try {
++          const records = eventResult.value.value.records.map((record) => record.event as SessionEvent)
++          events = createTranslator(childId).translateReplay(records)
++        } catch {
++          // Projections alone still fill status, model, timing and tokens.
++          events = []
++        }
++      }
++      if (projectionValues === undefined && !eventsLoaded) return undefined
++      return {
++        ...(projectionValues === undefined ? {} : { projections: projectionValues }),
++        events,
++        hasMore,
++        eventsLoaded,
++      }
++    },
+   })
+ 
+   /**
+@@ -675,6 +723,14 @@ export async function openRemoteSession(
+     // host: the choice is Session-local, the roster is process-level.
+     capabilities: {
+       native: {},
++      // Remote child sessions are discovered from the parent catalog; their
++      // durable detail is fetched lazily because the live control fold only
++      // carries children that are still alive when this client attaches.
++      subagents: {
++        hydrate: (agentId: string): void => {
++          void subagents.hydrate(agentId)
++        },
++      },
+       // `/permission` on a non-DSH Session is the typed `modes` capability:
+       // the Host's preset table is the roster, and each pick runs the official
+       // `/permission <preset>` command. Absent when the Host has no catalog.
+diff --git a/src/dsh-adapter/remote/subagents.ts b/src/dsh-adapter/remote/subagents.ts
+index d863285..ab6638b 100644
+--- a/src/dsh-adapter/remote/subagents.ts
++++ b/src/dsh-adapter/remote/subagents.ts
+@@ -9,13 +9,17 @@
+  * - each live child's `subagentTiming` projection reports its open turn or
+  *   latest closed turn, and `modelSelection` names its model;
+  * - a child's own `session/follow` stream carries its assistant and tool
+- *   traffic, which this module's owner attaches to the matching lane.
++ *   traffic, which this module's owner attaches to the matching lane;
++ * - a historical child is read on demand from its persisted projections and
++ *   recent session events (`loadHistory`) so the detail view shows its real
++ *   status, timing, model, tokens, tools and output instead of the unknown
++ *   placeholder used before any detail is loaded.
+  *
+  * This tracker turns those facts into the neutral `subagent.start/progress/end`
+  * Agent Events the shared activity projection already consumes, so Ctrl+A and
+  * the Subagents panel work the same way they do for a local DSH session.
+  */
+-import type { AgentEvent } from '../../agent/events.js'
++import type { AgentEvent, SubagentUsage } from '../../agent/events.js'
+ import type { ModelSelectionProjection, RemoteProjections } from './projections.js'
+ 
+ /** One child as published by the parent catalog (projection or durable event). */
+@@ -52,6 +56,18 @@ interface ChildState {
+   unsubProjection?: () => void
+ }
+ 
++/** Durable facts read for one historical child on demand. */
++export interface RemoteSubagentHistory {
++  /** The child Session's complete projection values at the read cut. */
++  readonly projections?: Readonly<Record<string, unknown>>
++  /** Translator output for the recent durable child log window. */
++  readonly events: readonly AgentEvent[]
++  /** Whether the log window omitted older records. */
++  readonly hasMore: boolean
++  /** False when only projections were read (the event RPC failed). */
++  readonly eventsLoaded: boolean
++}
++
+ export interface RemoteSubagentTrackerOptions {
+   readonly parentSessionId: string
+   readonly projections: RemoteProjections
+@@ -62,6 +78,11 @@ export interface RemoteSubagentTrackerOptions {
+     childSessionId: string,
+     mode: 'one-shot' | 'continuable' | 'unknown',
+   ) => void
++  /** Read a settled child's durable projections and recent log on demand. */
++  readonly loadHistory?: (
++    childSessionId: string,
++    mode: 'one-shot' | 'continuable' | 'unknown',
++  ) => Promise<RemoteSubagentHistory | undefined>
+ }
+ 
+ export interface RemoteSubagentTracker {
+@@ -74,6 +95,11 @@ export interface RemoteSubagentTracker {
+   bootstrap(): readonly AgentEvent[]
+   /** Subscribe to parent and child projections; open streams for live children. */
+   start(): void
++  /**
++   * Hydrate one historical child from persisted facts. Idempotent and
++   * best-effort: a failed read leaves the truthful `unknown` row in place.
++   */
++  hydrate(agentId: string): Promise<void>
+   dispose(): void
+ }
+ 
+@@ -134,8 +160,8 @@ function readCatalog(projections: RemoteProjections, parentSessionId: string): C
+   })
+ }
+ 
+-function readTiming(projections: RemoteProjections, childSessionId: string): SubagentTiming | undefined {
+-  const raw = asRecord(projections.get<unknown>(childSessionId, 'subagentTiming'))
++function parseTiming(value: unknown): SubagentTiming | undefined {
++  const raw = asRecord(value)
+   if (raw === undefined) return undefined
+   const activeRow = asRecord(raw.active)
+   const active = activeRow !== undefined && typeof activeRow.since === 'number'
+@@ -152,14 +178,23 @@ function readTiming(projections: RemoteProjections, childSessionId: string): Sub
+   }
+ }
+ 
+-function readModel(projections: RemoteProjections, childSessionId: string): string | undefined {
+-  const projection = projections.get<ModelSelectionProjection>(childSessionId, 'modelSelection')
++function parseModel(value: unknown): string | undefined {
++  if (value === null || value === undefined || typeof value !== 'object') return undefined
++  const projection = value as ModelSelectionProjection
+   const selected = projection?.next ?? projection?.lastUsed
+   return selected !== null && selected !== undefined && typeof selected.model === 'string' && selected.model !== ''
+     ? selected.model
+     : undefined
+ }
+ 
++function readTiming(projections: RemoteProjections, childSessionId: string): SubagentTiming | undefined {
++  return parseTiming(projections.get<unknown>(childSessionId, 'subagentTiming'))
++}
++
++function readModel(projections: RemoteProjections, childSessionId: string): string | undefined {
++  return parseModel(projections.get<unknown>(childSessionId, 'modelSelection'))
++}
++
+ function readIdentityLabel(projections: RemoteProjections, childSessionId: string): string | undefined {
+   const identity = projections.get<IdentityProjection | null>(childSessionId, 'subagent')
+   return identity !== null && identity !== undefined && typeof identity.label === 'string' && identity.label !== ''
+@@ -167,6 +202,91 @@ function readIdentityLabel(projections: RemoteProjections, childSessionId: strin
+     : undefined
+ }
+ 
++function parseTokenUsage(raw: unknown): Pick<SubagentUsage, 'input' | 'output' | 'total'> | undefined {
++  const row = asRecord(raw)
++  if (row === undefined) return undefined
++  const number = (value: unknown): number | undefined =>
++    typeof value === 'number' && Number.isFinite(value) ? value : undefined
++  const uncached = number(row.uncachedInputTokens)
++  const output = number(row.outputTokens)
++  const cacheRead = number(row.cacheReadTokens)
++  const cacheWrite = number(row.cacheWriteTokens)
++  if (uncached === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) return undefined
++  const input = (uncached ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
++  const out = output ?? 0
++  return { input, output: out, total: input + out }
++}
++
++type TurnEndEvent = Extract<AgentEvent, { readonly type: 'turn.end' }>
++type AssistantMessageEvent = Extract<AgentEvent, { readonly type: 'assistant.message' }>
++
++function lastTurnEndOf(events: readonly AgentEvent[]): TurnEndEvent | undefined {
++  for (let index = events.length - 1; index >= 0; index--) {
++    const event = events[index]
++    if (event?.type === 'turn.end') return event
++  }
++  return undefined
++}
++
++function lastAssistantTextOf(events: readonly AgentEvent[]): string | undefined {
++  for (let index = events.length - 1; index >= 0; index--) {
++    const event = events[index]
++    if (event?.type !== 'assistant.message') continue
++    const text = (event as AssistantMessageEvent).blocks
++      .map(block => block.type === 'text' && typeof block.text === 'string' ? block.text.trim() : '')
++      .filter(part => part !== '')
++      .join('\n')
++      .trim()
++    if (text !== '') return text
++  }
++  return undefined
++}
++
++function historicalStatus(
++  timing: SubagentTiming | undefined,
++  turnEnd: TurnEndEvent | undefined,
++): 'completed' | 'failed' | 'cancelled' | 'unknown' {
++  if (timing?.lastTurnEndedAt !== undefined) {
++    if (timing.lastTurnCompleted === true) return 'completed'
++    if (turnEnd?.reason.kind === 'aborted' || turnEnd?.reason.kind === 'interrupted') return 'cancelled'
++    if (turnEnd?.reason.kind === 'completed') return 'completed'
++    return 'failed'
++  }
++  switch (turnEnd?.reason.kind) {
++    case 'completed':
++      return 'completed'
++    case 'aborted':
++    case 'interrupted':
++      return 'cancelled'
++    case 'error':
++    case 'blocked':
++    case 'other':
++      return 'failed'
++    default:
++      return 'unknown'
++  }
++}
++
++/**
++ * Map one translated child event onto the lane event the shared activity
++ * projection routes to that child. Used by both the live follow stream and
++ * the historical detail read so both paths feed the same state.
++ */
++export function mapChildLaneEvent(event: AgentEvent, childId: string): AgentEvent | undefined {
++  switch (event.type) {
++    case 'assistant.attempt.start':
++    case 'assistant.delta':
++    case 'assistant.message':
++    case 'tool.call':
++    case 'tool.result':
++    case 'tool.progress':
++    case 'tool.output':
++      return { ...event, parentCallId: childId }
++    default:
++      return undefined
++  }
++}
++
+ /** Catalog modes map onto the direct-subagent address's narrower mode union. */
+ function addressModeOf(entry: CatalogEntry): 'one-shot' | 'continuable' | 'unknown' {
+   return entry.mode === 'one-shot' || entry.mode === 'continuable' ? entry.mode : 'unknown'
+@@ -178,9 +298,11 @@ function addressModeOf(entry: CatalogEntry): 'one-shot' | 'continuable' | 'unkno
+  * @returns the tracker consumed by `remote/session.ts`.
+  */
+ export function createRemoteSubagents(options: RemoteSubagentTrackerOptions): RemoteSubagentTracker {
+-  const { parentSessionId, projections, emit, ensureStream } = options
++  const { parentSessionId, projections, emit, ensureStream, loadHistory } = options
+   const recorded = new Map<string, CatalogEntry>()
+   const children = new Map<string, ChildState>()
++  const hydrated = new Set<string>()
++  const hydrating = new Set<string>()
+   let started = false
+   let disposed = false
+   let unsubParent: (() => void) | undefined
+@@ -212,10 +334,17 @@ export function createRemoteSubagents(options: RemoteSubagentTrackerOptions): Re
+     time,
+   })
+ 
+-  const endEvent = (child: ChildState, status: 'completed' | 'failed' | 'cancelled' | 'unknown', time: number): AgentEvent => ({
++  const endEvent = (
++    child: ChildState,
++    status: 'completed' | 'failed' | 'cancelled' | 'unknown',
++    time: number,
++    details: { readonly summary?: string; readonly usage?: SubagentUsage } = {},
++  ): AgentEvent => ({
+     type: 'subagent.end',
+     agentId: child.entry.id,
+     status,
++    ...(details.summary === undefined ? {} : { summary: details.summary }),
++    ...(details.usage === undefined ? {} : { usage: details.usage }),
+     time,
+   })
+ 
+@@ -243,6 +372,7 @@ export function createRemoteSubagents(options: RemoteSubagentTrackerOptions): Re
+     child.sawTiming = true
+     if (timing.active !== undefined) {
+       if (child.phase !== 'running') {
++        hydrated.delete(child.entry.id)
+         child.model = readModel(projections, child.entry.id) ?? child.model
+         child.phase = 'running'
+         emitEvent(startEvent(child, timing.active.since ?? Date.now()))
+@@ -270,6 +400,7 @@ export function createRemoteSubagents(options: RemoteSubagentTrackerOptions): Re
+     }
+     const timing = readTiming(projections, entry.id)
+     if (timing?.active !== undefined) {
++      hydrated.delete(entry.id)
+       child.sawTiming = true
+       child.model = readModel(projections, entry.id) ?? child.model
+       child.phase = 'running'
+@@ -359,9 +490,79 @@ export function createRemoteSubagents(options: RemoteSubagentTrackerOptions): Re
+         if (child.phase === 'running') ensureStream(child.entry.id, addressModeOf(child.entry))
+       }
+     },
++    async hydrate(agentId) {
++      if (disposed || !started || loadHistory === undefined || hydrated.has(agentId) || hydrating.has(agentId)) return
++      const child = children.get(agentId)
++      if (child === undefined || child.entry.mode === 'external' || child.phase === 'running') return
++      hydrating.add(agentId)
++      try {
++        const history = await loadHistory(agentId, addressModeOf(child.entry))
++        if (disposed || history === undefined) return
++        // A live start may have landed while the durable read was in flight;
++        // its stream is authoritative from then on.
++        if (children.get(agentId)?.phase === 'running') return
++        const values = history.projections
++        const model = parseModel(values?.modelSelection)
++        if (model !== undefined) child.model = model
++        const timing = parseTiming(values?.subagentTiming)
++        if (timing?.active !== undefined) {
++          child.sawTiming = true
++          child.phase = 'running'
++          emit([startEvent(child, timing.active.since ?? child.entry.createdAt)])
++          ensureStream(child.entry.id, addressModeOf(child.entry))
++          return
++        }
++        hydrated.add(agentId)
++        if (timing !== undefined) child.sawTiming = true
++        const turnEnd = lastTurnEndOf(history.events)
++        const status = historicalStatus(timing, turnEnd)
++        const endedAt = timing?.lastTurnEndedAt ?? turnEnd?.time ?? child.entry.createdAt
++        const tokenUsage = parseTokenUsage(values?.tokenUsage)
++        const durationMs = timing?.settledMs
++        const toolUses = history.eventsLoaded && !history.hasMore
++          ? history.events.filter(event => event.type === 'tool.call').length
++          : undefined
++        const usage: SubagentUsage | undefined = tokenUsage === undefined && durationMs === undefined && toolUses === undefined
++          ? undefined
++          : {
++              ...(tokenUsage ?? {}),
++              ...(durationMs === undefined ? {} : { durationMs }),
++              ...(toolUses === undefined ? {} : { toolUses }),
++            }
++        const lastAssistantText = lastAssistantTextOf(history.events)
++        const failure = turnEnd?.reason.kind === 'error'
++          ? turnEnd.reason.message
++          : turnEnd?.reason.kind === 'blocked'
++            ? turnEnd.reason.detail
++            : undefined
++        const summary = status === 'failed'
++          ? failure ?? lastAssistantText
++          : status === 'completed' ? lastAssistantText : undefined
++        const laneEvents = history.events.flatMap((event) => {
++          const mapped = mapChildLaneEvent(event, child.entry.id)
++          return mapped === undefined ? [] : [mapped]
++        })
++        child.phase = status === 'unknown' ? 'unknown' : 'settled'
++        emit([
++          startEvent(child, child.entry.createdAt),
++          ...laneEvents,
++          endEvent(child, status, endedAt, {
++            ...(summary === undefined || summary === '' ? {} : { summary }),
++            ...(usage === undefined ? {} : { usage }),
++          }),
++        ])
++      } catch {
++        // Historical detail is best-effort: keep the truthful unknown row and
++        // let a later open retry.
++      } finally {
++        hydrating.delete(agentId)
++      }
++    },
+     dispose() {
+       if (disposed) return
+       disposed = true
++      hydrated.clear()
++      hydrating.clear()
+       unsubParent?.()
+       for (const child of children.values()) {
+         child.unsubProjection?.()
+diff --git a/src/i18n.ts b/src/i18n.ts
+index cf925e6..ae20571 100644
+--- a/src/i18n.ts
++++ b/src/i18n.ts
+@@ -1990,6 +1990,7 @@ const dict = {
+   'subagent-mode-one-shot': { zh: '◇ 一次性', en: '◇ one-shot' },
+   'subagent-tab-summary': { zh: '摘要', en: 'Summary' },
+   'subagent-no-summary': { zh: '暂无摘要', en: 'No summary yet' },
++  'subagent-history-unloaded': { zh: '历史详情尚未加载', en: 'Historical details not loaded yet' },
+   'subagent-thinking-fold': { zh: '思考 · {{count}} 段 · {{chars}} 字', en: 'Thinking · {{count}} paras · {{chars}} chars' },
+   'subagent-thinking-expand': { zh: 'Enter 展开', en: 'Enter expand' },
+   'subagent-thinking-collapse': { zh: 'Enter 收起', en: 'Enter collapse' },
+diff --git a/src/screens/AgentTranscriptScene.tsx b/src/screens/AgentTranscriptScene.tsx
+index c323841..bc2dd04 100644
+--- a/src/screens/AgentTranscriptScene.tsx
++++ b/src/screens/AgentTranscriptScene.tsx
+@@ -74,6 +74,8 @@ export interface AgentTranscriptSceneProps {
+   readonly subagent: SubagentState
+   /** Called when this failed child is shown, never for its siblings. */
+   onFailureRead?: (subagent: SubagentState) => void
++  /** Load durable details for a catalog-only historical child when opened. */
++  onHydrate?: (agentId: string) => void
+   /** Where Esc returns to. */
+   readonly source: AgentViewSource
+   onExit(): void
+@@ -104,10 +106,19 @@ export interface AgentTranscriptSceneProps {
+  * The body uses the same transcript pager as the Detail page, with the
+  * live SubagentState tail merged in.
+  */
+-export function AgentTranscriptScene({ subagent, onFailureRead, source, onExit, loadTranscript, messages = [], compose, roster, onSwitchAgent }: AgentTranscriptSceneProps): React.ReactNode {
++export function AgentTranscriptScene({ subagent, onFailureRead, onHydrate, source, onExit, loadTranscript, messages = [], compose, roster, onSwitchAgent }: AgentTranscriptSceneProps): React.ReactNode {
+   React.useEffect(() => {
+     if (subagent.status === 'failed') onFailureRead?.(subagent)
+   }, [subagent, onFailureRead])
++  const onHydrateRef = React.useRef(onHydrate)
++  onHydrateRef.current = onHydrate
++  const hydratedAgentRef = React.useRef<string | null>(null)
++  React.useEffect(() => {
++    if (subagent.status === 'running' || subagent.status === 'starting') return
++    if (hydratedAgentRef.current === subagent.agentId) return
++    hydratedAgentRef.current = subagent.agentId
++    onHydrateRef.current?.(subagent.agentId)
++  }, [subagent.agentId, subagent.status])
+   const scrollRef = React.useRef<ScrollBoxHandle | null>(null)
+   const followRef = React.useRef(true)
+   React.useEffect(() => {
+@@ -455,8 +466,10 @@ function WorkbenchPanel({ subagent, parent, parentRow, rosterIds, siblings, swit
+   onSwitch(agentId: string): void
+ }): React.ReactNode {
+   const running = subagent.status === 'running' || subagent.status === 'starting'
++  const historicalUnknown = subagent.status === 'unknown'
+   const elapsed = running
+     ? Date.now() - subagent.startedAt
++    : historicalUnknown ? undefined
+     : subagent.completedAt !== undefined ? subagent.completedAt - subagent.startedAt : undefined
+   const shownDuration = subagent.reportedDurationMs ?? elapsed
+   const toolsCount = subagent.reportedToolUses ?? subagent.toolCalls.length
+diff --git a/src/screens/Chat.tsx b/src/screens/Chat.tsx
+index dd4e9c6..0035834 100644
+--- a/src/screens/Chat.tsx
++++ b/src/screens/Chat.tsx
+@@ -6763,6 +6763,7 @@ export function Chat({
+       <AgentTranscriptScene
+         subagent={viewSubagent}
+         onFailureRead={agent => subagentFailureRead.acknowledge(failureScope, agent)}
++        {...(channel.subagentControl?.hydrate === undefined ? {} : { onHydrate: channel.subagentControl.hydrate })}
+         source={agentView.source}
+         onExit={() => exitAgentView(agentView.source)}
+         {...(loadTranscript === undefined ? {} : { loadTranscript })}
+@@ -6795,6 +6796,7 @@ export function Chat({
+         subagent={subagent}
+         onFailureRead={agent => subagentFailureRead.acknowledge(failureScope, agent)}
+         onInterrupt={(id) => channel.subagentControl?.interrupt(id)}
++        {...(channel.subagentControl?.hydrate === undefined ? {} : { onHydrate: channel.subagentControl.hydrate })}
+         {...(channel.subagentControl?.history === undefined ? {} : { loadTranscript: channel.subagentControl.history })}
+         onOpenView={() => openAgentView(subagent.agentId, { kind: 'agent-detail', agentId: subagent.agentId })}
+         messages={detailMessages}

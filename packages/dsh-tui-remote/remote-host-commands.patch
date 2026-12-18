@@ -1,0 +1,177 @@
+diff --git a/src/dsh-adapter/channel.ts b/src/dsh-adapter/channel.ts
+index c630126..8ee5371 100644
+--- a/src/dsh-adapter/channel.ts
++++ b/src/dsh-adapter/channel.ts
+@@ -12,6 +12,7 @@ import { createDshSession, isAgentSession } from './backend/session.js'
+ import { cordisChannelHost } from './channel/cordis-host.js'
+ import { createCoreChannel } from './channel/core/compose.js'
+ import { attachDshExtensions } from './channel/extensions.js'
++import { attachHostRegistryCommands } from './channel/host-registry.js'
+ import { attachSessionWorkingActivity } from './channel/session-activity.js'
+ import { createChannelOwner } from './channel/owner.js'
+ import type { ChannelLaunchOptions } from './channel/state.js'
+@@ -44,12 +45,17 @@ export function createChannel(
+     const native = session.capabilities.native.dsh
+     if (native !== undefined) {
+       attachDshExtensions(core, ctx, native, options)
++    } else if (session.ref.backendId === 'dsh' && ctx.get('commands') !== undefined) {
++      // A remote DSH session carries no native handle, but its Host serves the
++      // registry through the client commands service; bridge it explicitly.
++      attachHostRegistryCommands(core, ctx)
+     } else if (options.startup !== undefined) {
+       // A placeholder learns its backend at the first adoption; a DSH
+       // session adopted then gets the same extensions.
+       core.extendOnAdopt(adopted => {
+         const dsh = adopted.capabilities.native.dsh
+         if (dsh !== undefined) attachDshExtensions(core, ctx, dsh, options)
++        else if (adopted.ref.backendId === 'dsh' && ctx.get('commands') !== undefined) attachHostRegistryCommands(core, ctx)
+       })
+     }
+     // A backend that builds its own working line (the Claude backend) exposes
+diff --git a/src/dsh-adapter/channel/host-registry.ts b/src/dsh-adapter/channel/host-registry.ts
+new file mode 100644
+index 0000000..3cd4257
+--- /dev/null
++++ b/src/dsh-adapter/channel/host-registry.ts
+@@ -0,0 +1,122 @@
++/**
++ * Host registry commands for a remote DSH session.
++ *
++ * A remote session has no `native.dsh` handle, so the DSH extension layer does
++ * not attach: the core lists only local commands plus `session.capabilities`.
++ * The Host still serves its slash-command registry through the client
++ * `commands` service (`remote/commands.ts`). This bridge merges those
++ * descriptors into the catalog after every bind and routes
++ * `runExternalCommand*` to the same service, so plugin commands (`/dream`,
++ * `/goal`, `/plan`, …) are visible, completable and executable.
++ */
++import type { Context } from '@deepseek-ai/cordis'
++import type { Agent } from '@deepseek-ai/dsh-agent'
++import type { CommandRuntime } from '@deepseek-ai/dsh-commands'
++import type { AgentCapabilities } from '../../adapter/ports/channel-capabilities.js'
++import type { CoreChannel } from './core/compose.js'
++import { HIDDEN_COMMAND_NAMES, type LocalCommand } from '../../commands.js'
++import { teamServiceActive, withTeamCommandVisibility } from '../team-mode.js'
++import { annotateCommandCapabilities } from './capabilities.js'
++import { createExternalCommandInvoker } from './external-commands.js'
++import { mentionAttachments } from './mentions.js'
++
++interface HostCommandDescriptor {
++  readonly name: string
++  readonly description: string
++  readonly input?: {
++    readonly hint?: string
++    readonly attachments?: boolean
++    readonly images?: boolean
++  }
++}
++
++/**
++ * Attach the host registry bridge to a remote DSH session's core.
++ * Called inside `createChannel`'s construction transaction, before `start()`.
++ */
++export function attachHostRegistryCommands(core: CoreChannel, ctx: Context): void {
++  const { state, binding, host, composer, notify } = core
++  const commandService = ctx.get('commands') as CommandRuntime | undefined
++  if (commandService === undefined) return
++
++  const capabilitiesOf = (): AgentCapabilities => {
++    const caps = binding.session.capabilities
++    const registered = (name: string): boolean => {
++      try {
++        return commandService.find(binding.agent as Agent, name) !== undefined
++      } catch {
++        return false
++      }
++    }
++    const compactLocal = caps.compact !== undefined
++    return {
++      compact: compactLocal
++        ? { route: 'local' }
++        : registered('compact')
++          ? { route: 'registry' }
++          : { route: 'none', reasonKey: 'capability-reason-no-compaction' },
++      plan: registered('plan')
++        ? { route: 'registry' }
++        : { route: 'none', reasonKey: 'capability-reason-no-plan-command' },
++      compaction: compactLocal,
++      pruner: false,
++      questionTool: caps.questions !== undefined,
++      skills: false,
++    }
++  }
++  const externalCommands = createExternalCommandInvoker(ctx, {
++    commandService,
++    runtime: host.adapterRuntime,
++    agent: () => binding.agent as Agent,
++    capture: () => binding.capture(),
++    bindingCurrent: capture => binding.isCurrent(capture as ReturnType<typeof binding.capture>),
++    allows: (subject, permission, scope) => host.currentGrantStore().allows(subject, permission, scope),
++    composer,
++    attachments: () => mentionAttachments(ctx),
++    notify: (...args) => notify(...args),
++  })
++
++  const refreshCommands = () => {
++    if (!core.owner.current()) return
++    const base = annotateCommandCapabilities(
++      withTeamCommandVisibility(
++        state.commandList.filter(command => command.external !== true),
++        teamServiceActive(ctx),
++      ),
++      capabilitiesOf(),
++    )
++    const known = new Set(base.map(command => command.name))
++    const hostCommands: LocalCommand[] = []
++    let descriptors: readonly HostCommandDescriptor[] = []
++    try {
++      descriptors = (commandService as unknown as {
++        list(agent: Agent | undefined): readonly HostCommandDescriptor[]
++      }).list(binding.agent)
++    } catch (error) {
++      ctx.logger.warn('dsh-tui: remote commands/list failed: %o', error)
++    }
++    for (const descriptor of descriptors) {
++      if (HIDDEN_COMMAND_NAMES.has(descriptor.name) || known.has(descriptor.name)) continue
++      known.add(descriptor.name)
++      const input = descriptor.input
++      hostCommands.push({
++        name: descriptor.name,
++        description: descriptor.description,
++        ...(input?.hint === undefined ? {} : { tag: input.hint }),
++        external: true,
++        acceptsImages: input?.attachments ?? input?.images === true,
++      })
++    }
++    state.commandList = [...base, ...hostCommands]
++    state.emit()
++  }
++
++  core.extend({
++    bind: { afterBind: refreshCommands },
++    delegates: {
++      runExternalCommand: (name, rawInput, images) => externalCommands.invokeText(name, rawInput, images),
++      runExternalCommandOutcome: (name, rawInput, images) => externalCommands.invoke(name, rawInput, images),
++    },
++    agentCapabilities: capabilitiesOf,
++  })
++}
+diff --git a/src/dsh-adapter/remote/commands.ts b/src/dsh-adapter/remote/commands.ts
+index 1f2cbd6..51a1f64 100644
+--- a/src/dsh-adapter/remote/commands.ts
++++ b/src/dsh-adapter/remote/commands.ts
+@@ -52,9 +52,12 @@ const service = {
+   list: (): readonly RemoteDescriptor[] => descriptors,
+   find: (_agent: unknown, name: string): RemoteDescriptor | undefined =>
+     descriptors.find((descriptor) => descriptor.name === name),
+-  execute: async (_agent: unknown, line: string, images: RemoteImages): Promise<unknown> => {
++  execute: async (_agent: unknown, line: string, images: unknown, _signal?: AbortSignal): Promise<unknown> => {
+     if (bound === undefined || current === undefined) return undefined
+-    const result = await bound.execute(current, line, images)
++    // Older-call-shape callers pass the abort signal as the third argument;
++    // only a real attachment array goes over the wire.
++    const attachments = Array.isArray(images) ? (images as RemoteImages) : []
++    const result = await bound.execute(current, line, attachments)
+     if (!result.ok) throw new Error(`remote: commands/execute failed: ${result.error?.message ?? 'unknown error'}`)
+     return result.value
+   },

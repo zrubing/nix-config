@@ -1466,3 +1466,160 @@ mode failed · remote: the Host did not confirm permission preset "danger-full-a
 4. 验证：完整 Nix 构建通过；契约自检 22/22；`approval-check` 的审批与提问回环
    均通过；安装后的原始 `--model` 命令可进入 TUI；NixOS generation 2194 已把
    `/etc/profiles/per-user/jojo/bin/dsh-tui-remote` 切到新 wrapper。
+
+## 44. `--model` 直接新建会话并只设置会话路由（2026-12-15）
+
+### 44.1 根因
+
+1. `startup-model.patch` 曾因源码基线漂移与依赖不存在的 `agentDefaultModel.editConfig`
+   被移出构建清单；启动器仍把 `--model` 搬进 `DSH_TUI_MODEL`，但远程入口从不读取，
+   于是按 `startupSessionFor(sessions, cwd)` 打开当前目录最近会话。该目录最近会话里
+   用 `/model` 切过的路由自然沿用下来。
+2. 宿主 `session/selectModel` 在记录 Session 路由后会无条件调用
+   `agentDefaultModel.saveSelection`，把选择同步改写进 profile 的
+   `agent-default-model` 行。直接给新会话调用它会把 `--model` 变成全局默认变更。
+
+### 44.2 改动
+
+1. `packages/dsh-tui-remote/startup-model.patch`（重新基于 v0.20.0 当前补丁栈生成）：
+   - 远程入口解析 `DSH_TUI_MODEL` 的 `<provider>/<model>[:<effort>]`；带 `--model`
+     时强制新建当前目录会话，不恢复已有会话；`--resume` / `--resume=<id>` /
+     `--continue` / `-c`（含没有历史目标的裸 `--resume`）直接报错。
+   - 新会话建好后调用 `session/selectModel({..., persistDefault:false})`，只写会话
+     自己的 `model/selection`；把返回的档位传给 `openRemoteSession` 的初始路由，
+     避免投影帧到达前底栏/`/model` 标记退回部署默认。
+   - 同一次启动的 `/new` 同样带该路由；`/resume` 打开既有会话保持它自己的记录。
+2. `pkgs/dsh-local/patches/dsh-session-select-model-scoped.patch` + `runtimePatched`：
+   - `SessionSelectModelRequest` 增加可选 `persistDefault`（缺省 `true` 保持上游
+     语义）；`false` 时跳过 `agentDefaultModel.saveSelection`。
+   - 同步 `typert.host.js` / `typert.remote-client.js` 的 strict codec 与 JSON schema，
+     以及 `lib/types/commands.js`、`src/commands.ts`、`src/types.ts`。
+
+### 44.3 验证（隔离宿主，不污染现有 `~/.dsh`）
+
+1. `nix build .#dsh-tui-remote` 与 `nix build .#homeConfigurations.jojo.activationPackage`
+   均通过；新宿主运行时的 controller 与两侧 typert schema 都含 `persistDefault`。
+2. 用新宿主二进制 + 复制的 profile 在 `127.0.0.1:3999` 起临时宿主（`DSH_HOME=/tmp/dsh-test-home`）：
+   - 先建旧会话并设 `deepseek-flash:high`；再带 `DSH_TUI_MODEL=deepseek-relay/deepseek-flash:max`
+     调 `openRemoteStartup`，得到**不同** session id，旧会话投影仍 `high`，新会话投影
+     `max`；随后 `/new` 的新 session 投影也为 `max`。
+   - 在新会话发一条最小消息，耐久日志 `request/header` 为
+     `provider=deepseek-relay, model=deepseek-flash, reasoningEffort=max`。
+   - 全程 `/tmp/dsh-test-home/profiles/nix-web/cordis.patch.yml` 哈希不变，确认
+     `agent-default-model` 未被改写。
+3. 显式 `--resume <id>` 与 `--model` 在远程入口抛冲突错误；裸 `--resume` 同样被
+   `hasResumeArg` 拦截（最终构建复测）。
+
+## 45. 远程 TUI 的 Ctrl+A 子代理目录与进度（2026-12-16）
+
+### 45.1 现场与根因
+
+远程会话里 `ask` 确实创建并续聊了同一个 continuable 子会话，父会话日志里有
+`subagent/catalog`、子会话日志有完整轮次；但按 Ctrl+A 的子代理面板是空的。
+
+1. dsh-tui 的子代理面板读 `channel.subagents`，它由共享 activity projection 消费
+   neutral `subagent.start/progress/end` 事件维护；本地 DSH 会话通过这些事件由 DSH
+   extension 的 subagent store 驱动。
+2. 远程会话没有本地 DSH extension（`capabilities.native` 为空，
+   `attachDshExtensions` 不执行），DSH translator 也不把 `subagent/catalog` 翻译成
+   neutral 事件，而是变成共享投影忽略的 custom 事件。
+3. 子代理自身的 assistant/tool 事件在另一条 session stream 上，远程适配器只 follow
+   当前会话，不会自动跟子会话。
+
+### 45.2 改法（`remote-subagents.patch`）
+
+新增 `src/dsh-adapter/remote/subagents.ts` 作为远程子代理 roster/status tracker：
+
+1. **发现**：父会话打开时读 `subagentCatalog` 投影并扫描快照里的
+   `subagent/catalog` 事件；之后同时订阅父投影变化与 live catalog 事件。投影刷新
+   不会重复登记同一子级。
+2. **状态**：订阅每个子会话的 `subagentTiming` / `modelSelection` 投影。
+   `active` 存在 → 发 `subagent.start`（恢复同一子级时重新发 start 重置本轮计时）；
+   `lastTurnEndedAt` → 按 `lastTurnCompleted` 发 `completed`/`failed` 的
+   `subagent.end`；历史冷子级没有实时投影时发 start + `unknown` end，之后若恢复
+   运行再发 start 覆盖；`external` 子级只登记为 unknown，不打开本地流。
+3. **进度**：子级进入运行或新登记时，`remote/session.ts` 为该子级打开
+   `session/follow`（自带 translator 与 attachment resolver），地址必须是
+   direct-subagent 形状
+   `{ kind: 'subagent', parentSessionId, childSessionId, mode }`——宿主对 subagent
+   Session 拒绝普通 `{ kind: 'session' }` 地址，返回 `session/agent-busy`。只把
+   `assistant.attempt.start/delta/message` 与 `tool.call/result/progress/output` 加上
+   `parentCallId = 子会话 id` 后投给父会话订阅者；共享 activity projection 按 lane
+   更新该子代理卡片的输出行、工具调用和 token，不污染父 transcript。
+4. **时序**：子代理初始事件并入 `history()`；打开会话到 channel 第一次 `subscribe`
+   之间产生的合成事件先排队，订阅时 flush。父会话关闭时统一 dispose 所有子级流与
+   投影订阅。
+5. **测试**：新增 `scripts/verify-remote-subagents.ts`（`verify:remote-subagents`，
+   已加入 `verify:build`）用假投影覆盖历史 unknown、运行/完成/失败、续聊重新 start、
+   live catalog、投影重复刷新、投影消失与 external 分支。
+
+### 45.3 验证
+
+1. `tsc -p tsconfig.json` 通过；`verify:remote-subagents` 14 项检查通过；
+   `verify:agent-domain`、`verify:adapter-boundary`、`verify:subagent-failure` 通过。
+2. 连接运行中的宿主只读打开既有会话：`history()` 含目标 `continuable` 子会话的
+   `subagent.start` / `subagent.end`（历史 unknown），`parentCallId` 为子会话 id，
+   关闭会话后订阅与流正常释放。
+3. 对既有 continuable 子会话用 direct-subagent 地址打开 `session/follow`，snapshot
+   301 条记录经 DSH translator 产出 `assistant.message`、`tool.call`、`tool.result`
+   等事件；同一请求换成普通 session 地址被宿主拒绝（`session/agent-busy`）。
+4. 完整 TUI 验收在新建/恢复会话并按 Ctrl+A 后确认面板出现该子代理及实时输出。
+
+## 46. 远程会话的宿主注册表命令（2026-12-16）
+
+### 46.1 现场与根因
+
+`dsh-dreaming` 已在 web profile 生效后，网页端能看到 `/dream`；`dsh-tui-remote` 里
+`/` 菜单只有 41 项，输入 `/dre` 没有补全，敲 `/dream` 会被当成普通消息发给模型。
+宿主的 `commands/list` 实际返回 10 个注册表命令：`compact`、`export`、`goal`、
+`permission`、`plan`、`feedback`、`blackhole`、`blackhole-memory`、
+`blackhole-recall`、`dream`。
+
+根因是远程会话的 `capabilities.native` 为 `{}`：
+
+1. `createChannel` 只在 `native.dsh !== undefined` 时调用 `attachDshExtensions`；
+   远程会话没有本地 DSH agent handle，因此整个 DSH 扩展层不挂载。
+2. 宿主命令表合并（`skill-catalog`）和 `runExternalCommand` /
+   `runExternalCommandOutcome` delegates 都在 `attachDshExtensions` 里。
+   §29 挂载的 `ctx.commands` 服务（`remote/commands.ts`）虽然可用，但远程模式没有
+   扩展去消费它，所以既没有描述符进入斜杠命令表，也没有可用的外部命令执行入口。
+3. 远程会话 `controls.seed` 按 `session.capabilities.commands` 构建命令表，只复现
+   本地命令；`capabilities.commands` 对远程会话并不存在。
+
+### 46.2 改法（`remote-host-commands.patch`）
+
+不复活整套 DSH 扩展，只给远程 DSH 会话补一层最小宿主注册表桥接：
+
+1. 新增 `src/dsh-adapter/channel/host-registry.ts`。`channel.ts` 在
+   `native.dsh` 缺省、`session.ref.backendId === 'dsh'` 且 `ctx.get('commands')`
+   存在时调用 `attachHostRegistryCommands`；占位会话 adopt 分支同样处理远程 DSH。
+2. 在 `bind.afterBind` 里重新合并命令表：保留 seed 出来的本地命令（本地同名优先），
+   从 `ctx.commands.list()` 追加宿主描述符，标为 `external: true`，`tag` 取
+   `input.hint`，`acceptsImages` 取 `input.attachments ?? input.images === true`；
+   跳过隐藏命令名。`remote/startup.ts` 在首次连接、`/new`、`/resume` 时刷新
+   `commands` 缓存，绑定时读取最新描述符。
+3. delegates 提供 `runExternalCommand` / `runExternalCommandOutcome`，复用
+   `createExternalCommandInvoker`（权限门、图片编码、`{ kind, text, consumeDraft }`
+   结算语义与本地一致）。`remote/commands.ts` 的 `execute` 增加第 4 参数并兼容旧
+   3 参形状（第 3 参不是数组时按无附件发送），保证图片能力探测通过后参数不串位。
+4. `agentCapabilities` 报告：`compact` 优先走会话的 `capabilities.compact`（本地
+   能力），`plan` 按宿主注册表是否存在 `plan` 命令给 `registry` 路由；
+   `questionTool` 仍按远程会话 `capabilities.questions` 判定。
+
+### 46.3 验证
+
+1. `nix build .#packages.x86_64-linux.dsh-tui-remote` 通过；产物包含
+   `channel/host-registry.js`，`channel.js` 已接入，`remote/commands.js` 已兼容 4 参。
+2. 用新产物 + 临时 `HOME` 在 tmux 真 pty 启动：`/` 菜单 48 项，等于原有 41 项加
+   宿主命令中不与本地重名的 7 项（`goal`、`plan`、`feedback`、`blackhole`、
+   `blackhole-memory`、`blackhole-recall`、`dream`；`compact`、`export`、`permission`
+   本地已有，本地优先）。
+3. 同 pty 输入 `/dre` 过滤出
+   `dream [report | now | learn | skills | status | run | diff <id> | apply <id> | discard <id> | rollback]`。
+4. 同 pty 执行 `/dream report` 回车，返回宿主输出
+   `No automatic dream has run yet. Start one with /dream now.`，确认
+   `commands/list` 与 `commands/execute` 全链路走通。
+5. 部署：`nixos-rebuild switch --flake .#zen14` 切到 generation 2300；安装后的
+   `~/.nix-profile/bin/dsh-tui-remote` 默认 `DSH_TUI_REMOTE_TREE` 已指向新产物，
+   复测 `/` 菜单 48 项、`/dre` 过滤出 `dream`。仍在运行的旧 TUI 进程需退出重开
+   才会加载新客户端代码。
