@@ -4,9 +4,7 @@
  * Registers one search provider and one fetch provider under the shared id
  * `browseros`. Both call the local BrowserOS neo MCP endpoint (`tools/call`
  * `run`) through a small stdio-free Streamable HTTP client. Each provider
- * operation runs in a fresh browser tab inside the `run` script and closes
- * that tab in `finally`, so workers keep only their MCP session, never a
- * pinned page that could go stale. A small worker pool runs independent MCP
+ * operation runs in a fresh browser tab. A small worker pool runs independent MCP
  * sessions in parallel (DSH fans multi-query search out concurrently).
  *
  * Search uses Google HTML first and DuckDuckGo HTML as fallback; fetch reads
@@ -14,19 +12,17 @@
  * wrapper, and caps the body. For fetch, the anonymous HTTP provider remains
  * an optional fallback when the browser cannot read the URL.
  *
- * Fetch results that are login or human-verification walls are not returned as
- * page text: the provider fails with `WEB_BROWSEROS_AUTH_REQUIRED` and includes
- * the host's `neo-takeover-url` handoff link so the model can ask the user to
- * sign in in BrowserOS neo and retry.
+ * 仅把需要判断的页面及所属 MCP 会话移交给当前 Agent，释放并发槽位。
  */
 import { execFile } from 'node:child_process'
 import z from '@deepseek-ai/schemastery'
 import { WebError } from '@deepseek-ai/dsh-web'
 import { deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { HttpFetchProvider } from '@deepseek-ai/dsh-web-fetch-http'
+import { installReview } from './review.js'
 
 export const name = 'web-browseros'
-export const inject = ['web']
+export const inject = ['web', 'agents', 'llm', 'userQuestions', 'systemPrompt']
 export const PROVIDER_ID = 'browseros'
 export const AUTH_REQUIRED_CODE = 'WEB_BROWSEROS_AUTH_REQUIRED'
 export const DEFAULT_ENDPOINT = 'http://127.0.0.1:9010/mcp'
@@ -47,7 +43,6 @@ const HTTP_FALLBACK_MAX_REDIRECTS = 5
 const HTTP_FALLBACK_USER_AGENT = 'dsh-web-browseros/0.1.0'
 const TAKEOVER_COMMAND_TIMEOUT_MS = 2000
 const TAKEOVER_COMMAND_MAX_BUFFER = 16 * 1024
-const AUTH_WALL_MAX_PAGE_CHARS = 4000
 
 /** Plugin configuration. All fields are plain composition config (not volatile). */
 export const Config = z.object({
@@ -67,6 +62,8 @@ export const Config = z.object({
   fetchFallbackHttp: z.boolean().default(true),
   /** Command that prints the host's BrowserOS neo human takeover URL. */
   takeoverCommand: z.string().default('neo-takeover-url'),
+  reviewTimeoutMs: z.number().step(1).min(1000).default(30000),
+  handoffTimeoutMs: z.number().step(1).min(1000).default(300000),
 })
 
 /** JSON literal that is safe to embed inside a generated run script. */
@@ -184,6 +181,7 @@ export class NeoMcpClient {
     let retriedSession = false
     for (;;) {
       try {
+        if (this.pinned && !this.sessionId) throw new Error('Original BrowserOS neo session expired')
         await this.#ensureSession(signal)
         const id = this.nextId++
         const message = await this.#rpc({
@@ -214,7 +212,7 @@ export class NeoMcpClient {
         }
         return result
       } catch (error) {
-        if (error && error.sessionExpired === true && !retriedSession) {
+        if (error && error.sessionExpired === true && !retriedSession && !this.pinned) {
           retriedSession = true
           this.sessionId = undefined
           continue
@@ -355,7 +353,7 @@ class WorkerPool {
     try {
       return await fn(client)
     } finally {
-      this.release(client)
+      this.release(client.pinned ? new NeoMcpClient(client.endpoint) : client)
     }
   }
 }
@@ -432,18 +430,65 @@ export function searchUrl(engine, query, maxResults) {
   throw new Error(`unknown search engine: ${engine}`)
 }
 
-/** Generate the `run` script for one search engine. */
-export function buildSearchScript({ engine, url, limit, snippetChars }) {
+// Google 完成人工验证后会给原搜索地址附加参数，搜索词和其他条件仍须完全一致。
+function matchesTarget(current, requested, engine) {
+  if (current === requested) return true
+  const prefix = 'https://www.google.com/search?'
+  if (engine !== 'google' || typeof current !== 'string' || current.includes('#')
+    || !current.startsWith(prefix) || !requested.startsWith(prefix)) return false
+  const params = url => url.slice(prefix.length).split('&')
+    .filter(field => !/^(?:sei|google_abuse)=/.test(field))
+    .map(field => field.startsWith('q=') ? 'q=' + encodeURIComponent(decodeURIComponent(field.slice(2).replace(/\+/g, ' '))) : field)
+    .sort().join('&')
+  try { return params(current) === params(requested) } catch { return false }
+}
+
+function withTab({ url, retain, pageId, engine, body }) {
+  const resume = Number.isSafeInteger(pageId)
   return `
-const ENGINE = ${jsLiteral(engine)};
 const URL_TO_OPEN = ${jsLiteral(url)};
+let p, keep = false;
+try {
+  ${resume ? `const tab = (await browser.pages.list()).find(t => t.pageId === ${pageId} && t.ownership === 'mine');
+  if (!tab) return { ok: false, failure: 'tab' };
+  keep = true;
+  p = browser.page(tab.pageId);
+  const before = (await p.info()).url;
+  if (!(${matchesTarget.toString()})(before, URL_TO_OPEN, ${jsLiteral(engine ?? null)})) {
+    return { ok: false, failure: 'target', url: before?.split(/[?#]/)[0] };
+  }
+  const nav = { status: (await p.evaluateInPage(() => performance.getEntriesByType('navigation')[0]?.responseStatus)).value };
+  if (!(nav.status >= 200 && nav.status < 300)) return { ok: false, failure: 'status', status: nav.status };` : `p = await browser.open('about:blank');
+  const nav = await p.goto(URL_TO_OPEN);`}
+  const value = await (async () => { ${body} })();
+  const info = await p.info();
+  value.ok = true;
+  value.status = nav && typeof nav.status === 'number' ? nav.status : null;
+  value.url = info && info.url || ${resume ? "''" : 'URL_TO_OPEN'};
+  value.title = info && info.title || '';
+  ${retain ? `const detect = (${createDetector.toString()})();
+  value.wall = detect(value);
+  if (value.wall) {
+    value.pageId = p.id;
+    keep = true;
+    delete value.content;
+    delete value.title;
+    delete value.results;
+  }` : ''}
+  return value;
+} catch (error) {
+  return { ok: false, error: String(error && error.message ? error.message : error) };
+} finally {
+  if (p && !keep) { try { await p.close(); } catch (_) {} }
+}
+`
+}
+
+export function buildSearchScript({ engine, url, limit, snippetChars, retain, pageId }) {
+  return withTab({ url, retain, pageId, engine, body: `
+const ENGINE = ${jsLiteral(engine)};
 const LIMIT = ${Number(limit)};
 const SNIPPET_CHARS = ${Number(snippetChars)};
-let p;
-try {
-  p = await browser.open('about:blank');
-  const nav = await p.goto(URL_TO_OPEN);
-  const info = await p.info();
   try { await p.waitForSelector(ENGINE === 'google' ? 'a h3' : '.result', { timeout: 2000 }); } catch (_) {}
   const ext = await p.evaluateInPage((opts) => {
     const clamp = (value, max) => {
@@ -512,32 +557,16 @@ try {
     return items;
   }, { engine: ENGINE, limit: LIMIT, snippetChars: SNIPPET_CHARS });
   const results = Array.isArray(ext && ext.value) ? ext.value : [];
-  return {
-    ok: true,
-    engine: ENGINE,
-    status: nav && typeof nav.status === 'number' ? nav.status : null,
-    url: info && info.url ? info.url : URL_TO_OPEN,
-    title: info && info.title ? info.title : '',
-    results,
-  };
-} catch (error) {
-  return { ok: false, engine: ENGINE, error: String(error && error.message ? error.message : error), results: [] };
-} finally {
-  if (p) { try { await p.close(); } catch (_) {} }
-}
-`
+  if (results.length) return { engine: ENGINE, results };
+  const content = await p.read().catch(() => '');
+  return { engine: ENGINE, results, content: content.slice(0, 4001) };
+` })
 }
 
 /** Generate the `run` script for one page fetch. */
-export function buildFetchScript({ url, maxChars }) {
-  return `
-const URL_TO_OPEN = ${jsLiteral(url)};
+export function buildFetchScript({ url, maxChars, retain, pageId }) {
+  return withTab({ url, retain, pageId, body: `
 const MAX_CHARS = ${Number(maxChars)};
-let p;
-try {
-  p = await browser.open('about:blank');
-  const nav = await p.goto(URL_TO_OPEN);
-  const info = await p.info();
   const raw = await p.read();
   let text = typeof raw === 'string' ? raw : String(raw == null ? '' : raw);
   if (text.startsWith('[UNTRUSTED_PAGE_CONTENT')) {
@@ -587,22 +616,8 @@ try {
       };
     }
   } catch (_) {}
-  return {
-    ok: true,
-    status: nav && typeof nav.status === 'number' ? nav.status : 200,
-    url: info && info.url ? info.url : URL_TO_OPEN,
-    title: info && info.title ? info.title : '',
-    content,
-    truncated: fullLength > content.length,
-    fullLength,
-    probe,
-  };
-} catch (error) {
-  return { ok: false, error: String(error && error.message ? error.message : error) };
-} finally {
-  if (p) { try { await p.close(); } catch (_) {} }
-}
-`
+  return { content, truncated: fullLength > content.length, fullLength, probe };
+` })
 }
 
 /** Validate a fetch URL before it reaches the browser (no file:/chrome:/credentials). */
@@ -622,6 +637,9 @@ export function validateFetchUrl(raw) {
   return url.href
 }
 
+// 同一份判定在 neo 的无 DOM 运行环境和宿主内执行。
+function createDetector() {
+const AUTH_WALL_MAX_PAGE_CHARS = 4000
 const LOGIN_URL_SEGMENT_RE = /(?:^|\/)(?:login|log-in|logon|signin|sign-in|sign_in|servicelogin|auth|authenticate|authentication|authorize|oauth|oauth2|sso|guest|wp-login\.php|users\/sign_in|sessions?\/new|account\/login|accounts\/login)(?:\/|$)/i
 const LOGIN_HOST_RE = /^(?:login|signin|sign-in|log-in|auth|accounts|sso)\./i
 const LOGIN_TITLE_RES = [
@@ -645,51 +663,10 @@ const CHALLENGE_URL_RE = /(?:^|\/)(?:sorry\/index|cdn-cgi\/challenge-platform|__
 const CHALLENGE_TEXT_RE = /\bverify (?:that )?you are human\b|\bchecking your browser\b|\benable javascript and cookies to continue\b|\bcomplete the security check\b|\bplease complete the captcha\b|请完成(?:安全)?验证|验证您是人类|人机验证|完成验证码/i
 const TWO_FACTOR_RE = /\b(?:two[- ]factor|2fa|two[- ]step|verification code|verify your identity|confirm your identity)\b|双重验证|两步验证|身份验证|验证码/i
 
-/** Whether a final URL is a login/auth endpoint (path, hash route, or auth host). */
-function looksLikeLoginUrl(raw) {
-  let url
-  try {
-    url = new URL(raw)
-  } catch {
-    return false
-  }
-  const route = `${url.pathname}${url.hash}`.toLowerCase()
-  return LOGIN_URL_SEGMENT_RE.test(route) || LOGIN_HOST_RE.test(url.hostname)
-}
-
-/** Whether a page title names a login page. */
-function looksLikeLoginTitle(title) {
-  if (title.length === 0 || title.length > 200) return false
-  return LOGIN_TITLE_RES.some(re => re.test(title))
-}
-
-/** Whether a final URL is a captcha / bot-challenge endpoint. */
-function looksLikeChallengeUrl(raw) {
-  let url
-  try {
-    url = new URL(raw)
-  } catch {
-    return false
-  }
-  return CHALLENGE_URL_RE.test(url.pathname)
-}
-
-/**
- * Detect a login or human-verification wall in a settled browser fetch result.
- * Conservative: normal pages that merely carry a "Sign in" link or "Sign in to
- * comment" snippet do not match; a login URL/title, a visible password/OTP form,
- * or an explicit verification challenge does.
- *
- * @param {{ requestedUrl?: string, finalUrl?: string, status?: number, title?: string,
- *   content?: string, probe?: { hasPasswordField?: boolean, hasCaptcha?: boolean, hasOtpField?: boolean } }} input
- * @returns {{ kind: 'login' | 'verification', reason: string } | null}
- */
-export function detectAuthWall(input) {
+return function detectAuthWall(input) {
   const status = Number.isInteger(input?.status) ? input.status : undefined
-  const requestedUrl = typeof input?.requestedUrl === 'string' ? input.requestedUrl : ''
-  const finalUrl = typeof input?.finalUrl === 'string' && input.finalUrl.length > 0
-    ? input.finalUrl
-    : requestedUrl
+  const finalUrl = input?.finalUrl || input?.url || input?.requestedUrl || ''
+  const [, hostname = '', path = ''] = /^https?:\/\/([^/?#]+)([^?#]*)/i.exec(finalUrl) || []
   const title = typeof input?.title === 'string'
     ? input.title.replace(/\s+/g, ' ').trim().slice(0, 200)
     : ''
@@ -702,17 +679,21 @@ export function detectAuthWall(input) {
   const hasCaptcha = probe.hasCaptcha === true
   const hasOtpField = probe.hasOtpField === true
 
-  const loginUrl = looksLikeLoginUrl(finalUrl)
-  const loginTitle = looksLikeLoginTitle(title)
+  const loginUrl = LOGIN_HOST_RE.test(hostname) || LOGIN_URL_SEGMENT_RE.test(path + (finalUrl.split('#')[1] || ''))
+  const loginTitle = LOGIN_TITLE_RES.some(re => re.test(title))
   const gateText = shortPage && GATE_TEXT_RE.test(excerpt)
-  const challengeTitle = CHALLENGE_TITLE_RES.some(re => re.test(title))
-  const challengeUrl = looksLikeChallengeUrl(finalUrl)
+  const challengeTitle = !/ - (?:Google Search|Google 搜索)|at DuckDuckGo$/i.test(title) && CHALLENGE_TITLE_RES.some(re => re.test(title))
+  const challengeUrl = CHALLENGE_URL_RE.test(path) || (input.engine === 'google' && /^\/sorry\//.test(path))
   const challengeText = shortPage && CHALLENGE_TEXT_RE.test(excerpt)
   const twoFactor = TWO_FACTOR_RE.test(title) || TWO_FACTOR_RE.test(finalUrl) || (shortPage && TWO_FACTOR_RE.test(excerpt))
 
   if (status === 401) return { kind: 'login', reason: 'HTTP 401' }
-  if (challengeTitle) return { kind: 'verification', reason: 'verification page title' }
   if (challengeUrl) return { kind: 'verification', reason: 'verification URL' }
+  if (input.engine && input.results?.length) return null
+  if (challengeTitle) return { kind: 'verification', reason: 'verification page title' }
+  if (input.engine && /our systems have detected unusual traffic|select all squares containing a duck|please complete the following challenge to confirm this search|我们的系统检测到.*异常流量/i.test(excerpt)) {
+    return { kind: 'verification', reason: 'search challenge' }
+  }
   if (challengeText) return { kind: 'verification', reason: 'page text requires human verification' }
   if (hasCaptcha && (shortPage || loginUrl || loginTitle || gateText)) {
     return { kind: 'verification', reason: 'CAPTCHA on page' }
@@ -734,6 +715,9 @@ export function detectAuthWall(input) {
   }
   return null
 }
+}
+
+export const detectAuthWall = createDetector()
 
 /** Run the host takeover helper once; resolve to its first http(s) line or undefined. */
 function resolveTakeoverUrl(command) {
@@ -767,7 +751,7 @@ function displayUrl(raw) {
     const url = new URL(raw)
     return `${url.origin}${url.pathname}`
   } catch {
-    return String(raw ?? '').slice(0, 300)
+    return ''
   }
 }
 
@@ -839,11 +823,59 @@ export class BrowserosBackend {
     return await this.takeoverPending
   }
 
-  /** Build the model-facing error for a login / verification wall. */
+  async #inspect(options, signal, timeoutMs) {
+    const { url, engine, maxResults } = options
+    const scope = this.scope?.()
+    const build = engine ? buildSearchScript : buildFetchScript
+    const code = build({ ...options, retain: Boolean(scope) })
+    return this.pool.use(signal, async client => {
+      const value = await callRun(client, code, { signal, timeoutMs })
+      if (!value?.ok) throw new WebError(`BrowserOS neo navigation failed: ${value?.error || 'unknown error'}`,
+        engine ? 'WEB_BROWSEROS_SEARCH_FAILED' : 'WEB_BROWSEROS_FETCH_FAILED')
+      const wall = value.wall || detectAuthWall(value)
+      if (!wall) return value
+      const pageId = value.pageId
+      if (!scope || !Number.isSafeInteger(pageId) || pageId < 1) throw await this.#authRequiredError(url, value, wall)
+      client.pinned = true
+      scope.hold({
+        url, pageId, kind: wall.kind, site: new URL(url).hostname,
+        query: options.query,
+        close: async () => {
+          if (!client.sessionId) return
+          await callRun(client, `
+            const tab = (await browser.pages.list()).find(t => t.pageId === ${pageId} && t.ownership === 'mine');
+            const matches = ${matchesTarget.toString()};
+            if (tab && (tab.url === ${jsLiteral(value.url)} || matches(tab.url, ${jsLiteral(url)}, ${jsLiteral(engine ?? null)}))) await browser.page(tab.pageId).close();
+            return Boolean(tab);`, { timeoutMs: 3000 })
+        },
+        resume: async signal => {
+          const result = await callRun(client, build({ ...options, pageId }), { signal, timeoutMs })
+          if (result?.failure === 'tab') return { failure: '原标签页已关闭或不再归本会话管理' }
+          if (result?.failure === 'target' || (result?.ok && !matchesTarget(result.url, url, engine))) {
+            return { failure: detectAuthWall({ url: result.url, engine }) ? '仍停留在验证地址' : '页面地址或搜索条件已改变' }
+          }
+          if (result?.failure === 'status' || (result?.ok && !(result.status >= 200 && result.status < 300))) {
+            return { failure: Number.isInteger(result.status) && result.status >= 100 && result.status <= 599
+              ? `原页面响应为 HTTP ${result.status}` : '无法获取原页面响应状态' }
+          }
+          if (!result?.ok) return { failure: '读取原标签页出错' }
+          if (detectAuthWall(result)) return { failure: '复查时仍检测到登录或验证页面' }
+          if (engine) {
+            const sources = normalizeSearchResults(result, maxResults, this.snippetChars)
+            return sources.length ? { sources } : { failure: '未能提取搜索结果' }
+          }
+          if (!result.content?.trim()) return { failure: '页面没有可读正文' }
+          return { url: displayUrl(url), statusCode: result.status, body: { kind: 'text', content: result.content }, truncated: result.truncated }
+        },
+      })
+      return { wall }
+    })
+  }
+
   async #authRequiredError(url, value, wall) {
     const finalUrl = typeof value?.url === 'string' && value.url.length > 0 ? value.url : url
     const status = Number.isInteger(value?.status) ? value.status : undefined
-    const requestedDisplay = String(url)
+    const requestedDisplay = displayUrl(url)
     const finalDisplay = displayUrl(finalUrl)
     const detail = [
       `requested ${requestedDisplay}`,
@@ -859,8 +891,7 @@ export class BrowserosBackend {
       : 'Run `neo-takeover-url` on the host to get the takeover link.'
     return new WebError(
       `${label}: BrowserOS neo hit a ${kind} (${detail}). No page content was returned. `
-      + `Ask the user to open the takeover link, navigate to ${requestedDisplay} in BrowserOS neo, complete the sign-in or verification, `
-      + 'and reply "已登录"; do not retry automatically before that, then retry web_fetch on the same URL. '
+      + 'Manual handoff required outside managed review. Wait for "已登录" before retrying. '
       + link,
       AUTH_REQUIRED_CODE,
     )
@@ -871,12 +902,14 @@ export class BrowserosBackend {
     if (!this.endpointValid) throw new WebError('BrowserOS neo endpoint is invalid', 'WEB_BROWSEROS_UNAVAILABLE')
     const query = typeof request?.query === 'string' ? request.query.trim() : ''
     if (query.length === 0) throw new WebError('web search query is empty', 'WEB_SEARCH_INVALID_REQUEST')
+    const scope = this.scope?.()
+    if (scope?.blocked(query)) return { content: 'BrowserOS: query unavailable. Do not retry.', sources: [], truncated: false }
     const requested = Number.isFinite(request.maxResults) ? Math.floor(request.maxResults) : 10
     const maxResults = Math.max(1, Math.min(MAX_SEARCH_RESULTS, requested))
     const timeoutMs = this.searchTimeoutMs
     const startedAt = Date.now()
     using d = deadline(signal, timeoutMs, 'WEB_BROWSEROS_TIMEOUT')
-    let lastError
+    let lastError, challenge
     for (const engine of SEARCH_ENGINES) {
       if (signal?.aborted) throw new WebError('web search aborted', 'WEB_ABORTED')
       if (timeoutOf(d.signal) !== undefined) break
@@ -884,35 +917,29 @@ export class BrowserosBackend {
       if (remaining < 500) break
       const attemptTimeout = Math.min(MAX_SEARCH_ENGINE_TIMEOUT_MS, remaining)
       const limit = Math.min(MAX_SEARCH_RESULTS, maxResults + 5)
-      const script = buildSearchScript({
-        engine,
-        url: searchUrl(engine, query, maxResults),
-        limit,
-        snippetChars: this.snippetChars,
-      })
       try {
-        const value = await this.pool.use(d.signal, async (client) => {
-          const result = await callRun(client, script, { signal: d.signal, timeoutMs: attemptTimeout })
-          if (!result || result.ok === false) {
-            throw new WebError(
-              `BrowserOS neo ${engine} search failed: ${result?.error || 'navigation failed'}`,
-              'WEB_BROWSEROS_SEARCH_FAILED',
-            )
-          }
-          return result
-        })
+        const value = await this.#inspect({
+          engine, query, maxResults, limit, url: searchUrl(engine, query, maxResults), snippetChars: this.snippetChars,
+        }, d.signal, attemptTimeout)
+        if (value.wall) {
+          challenge = { content: 'BrowserOS: search source pending review. Do not retry.', sources: [], truncated: false }
+          continue
+        }
         const sources = normalizeSearchResults(value, maxResults, this.snippetChars)
         if (sources.length > 0) return { sources, truncated: false }
         lastError = new WebError(`BrowserOS neo ${engine} search returned no results`, 'WEB_BROWSEROS_SEARCH_EMPTY')
       } catch (error) {
         if (signal?.aborted) throw new WebError('web search aborted', 'WEB_ABORTED', { cause: error })
+        if (error.code === AUTH_REQUIRED_CODE) throw error
         lastError = error
       }
     }
     if (signal?.aborted) throw new WebError('web search aborted', 'WEB_ABORTED', { cause: lastError })
+    if (challenge) return challenge
     if (timeoutOf(d.signal) !== undefined) {
       throw new WebError(`BrowserOS neo search timed out after ${timeoutMs} ms`, 'WEB_BROWSEROS_TIMEOUT', { cause: lastError })
     }
+    if (scope?.multi && lastError?.code === 'WEB_BROWSEROS_SEARCH_EMPTY') return { sources: [], truncated: false }
     if (lastError instanceof WebError) throw lastError
     throw new WebError(`BrowserOS neo search failed: ${errorMessage(lastError)}`, 'WEB_BROWSEROS_SEARCH_FAILED', { cause: lastError })
   }
@@ -920,32 +947,14 @@ export class BrowserosBackend {
   async #browserFetch(url, signal) {
     const timeoutMs = this.fetchTimeoutMs
     using d = deadline(signal, timeoutMs, 'WEB_BROWSEROS_TIMEOUT')
-    const script = buildFetchScript({ url, maxChars: this.maxBodyChars })
     try {
-      const value = await this.pool.use(d.signal, async (client) => {
-        const result = await callRun(client, script, { signal: d.signal, timeoutMs })
-        if (!result || result.ok === false) {
-          throw new WebError(
-            `BrowserOS neo navigation failed: ${result?.error || 'unknown error'}`,
-            'WEB_BROWSEROS_FETCH_FAILED',
-          )
-        }
-        return result
-      })
+      const value = await this.#inspect({ url, maxChars: this.maxBodyChars }, d.signal, timeoutMs)
+      if (value.wall) throw new WebError('BrowserOS: source pending review. No page content returned. Do not retry.', AUTH_REQUIRED_CODE)
       if (!value || typeof value.content !== 'string') {
         throw new WebError('BrowserOS neo fetch returned no page text', 'WEB_BROWSEROS_FETCH_FAILED')
       }
       const statusCode = typeof value.status === 'number' && value.status >= 100 && value.status <= 599 ? value.status : 200
       const finalUrl = typeof value.url === 'string' && value.url.length > 0 ? value.url : url
-      const wall = detectAuthWall({
-        requestedUrl: url,
-        finalUrl,
-        status: statusCode,
-        title: value.title,
-        content: value.content,
-        probe: value.probe,
-      })
-      if (wall !== null) throw await this.#authRequiredError(url, value, wall)
       return {
         url: finalUrl,
         statusCode,
@@ -965,6 +974,7 @@ export class BrowserosBackend {
   async fetch(request, signal) {
     if (signal?.aborted) throw new WebError('web fetch aborted', 'WEB_ABORTED')
     const url = validateFetchUrl(request?.url)
+    if (this.scope?.()?.blocked(url)) throw new WebError('BrowserOS: source unavailable. Do not retry.', AUTH_REQUIRED_CODE)
     if (!this.endpointValid) {
       if (this.fetchFallbackHttp) return await this.httpFetch.fetch({ url }, signal)
       throw new WebError('BrowserOS neo endpoint is invalid', 'WEB_BROWSEROS_UNAVAILABLE')
@@ -1001,6 +1011,10 @@ export class BrowserosBackend {
       )
     }
   }
+
+  attach(ctx, config) {
+    this.scope = installReview(ctx, config, () => this.#resolveTakeoverUrl())
+  }
 }
 
 /**
@@ -1010,12 +1024,13 @@ export class BrowserosBackend {
  */
 export function apply(ctx, config) {
   const backend = new BrowserosBackend(config)
+  backend.attach(ctx, config)
   const info = {
     id: PROVIDER_ID,
     title: 'BrowserOS neo',
     description: {
-      en: 'Uses the local BrowserOS neo browser (JavaScript-capable, signed-in sessions) for search and page reading. Free and local; slower than API backends.',
-      zh: '通过本机 BrowserOS neo 浏览器搜索和读取网页（支持 JavaScript 与已登录会话）。免费、本地执行；比 API 后端慢。',
+      en: 'Search and read pages in BrowserOS neo. Blocked sources trigger a separate review by the current model.',
+      zh: '使用本机 BrowserOS neo 搜索和读取网页。遇到验证时由当前模型额外判断是否需要接管。',
     },
     available: () => backend.available(),
   }

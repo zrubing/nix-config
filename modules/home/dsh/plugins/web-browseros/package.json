@@ -11,6 +11,7 @@
   },
   "files": [
     "lib/index.js",
+    "lib/review.js",
     "lib/client.js"
   ],
   "license": "MIT",

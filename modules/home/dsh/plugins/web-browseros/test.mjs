@@ -4,13 +4,14 @@
  * Runs with plain node (no dsh process, no real browser, no external network):
  * a tiny in-process fake MCP server speaks Streamable HTTP + SSE like neo's
  * endpoint, and a local HTTP server exercises the anonymous HTTP fetch
- * fallback. The generated `run` scripts are inspected but not executed.
+ * fallback. Review tests run the generated scripts against isolated pages.
  */
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { apply as mountTools, Config as ToolConfig } from '@deepseek-ai/dsh-tool-web'
 import {
   AUTH_REQUIRED_CODE,
   apply,
@@ -132,6 +133,8 @@ async function startFakeMcp(handler = {}) {
 function fakeContext() {
   const registered = { search: [], fetch: [] }
   const ctx = {
+    on() {}, effect(fn) { fn() },
+    systemPrompt: { section() {}, getSectionOrder() { return 0 } },
     web: {
       registerSearchProvider(provider) {
         registered.search.push(provider)
@@ -144,6 +147,234 @@ function fakeContext() {
     },
   }
   return { ctx, registered }
+}
+
+async function testReview() {
+  const pages = new Map()
+  const opened = [], reviews = [], cards = [], injected = []
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor
+  let response = 'skip', answer = 0, pageNumber = 0, reads = 0
+  let verifiedUrl = url => url
+  const mcp = await startFakeMcp({
+    async toolsCall({ args, sid }) {
+      const browser = {
+        pages: { list: async () => [...pages.values()].map(p => ({ pageId: p.id, url: p.url, ownership: p.sid === sid ? 'mine' : 'other-agent' })) },
+        page(id) { return pages.get(id) },
+        async open() {
+          const id = ++pageNumber
+          const p = {
+            id, sid, verified: false,
+            async goto(url) {
+              opened.push(url)
+              this.url = url
+              this.search = url.includes('google.com') || url.includes('duckduckgo.com')
+              this.wall = url.includes('locked.test') || url.includes('q=blocked') || (url.includes('google.com') && url.includes('q=alternate'))
+              return { status: url.endsWith('/denied') ? 401 : this.wall ? 403 : 200 }
+            },
+            async info() {
+              return { url: this.url, title: this.wall && !this.verified ? 'Just a moment...' : 'Page' }
+            },
+            async waitForSelector() {},
+            async evaluateInPage(fn) {
+              if (String(fn).includes('responseStatus')) return { value: this.url.endsWith('/denied') ? 401 : this.verified ? 200 : 403 }
+              if (!this.search) return { value: {} }
+              return { value: this.wall && !this.verified ? [] : [{ url: 'https://open.test/article', title: 'Guide', snippet: 'public information' }] }
+            },
+            async read() {
+              if (this.verified) reads++
+              return this.wall ? this.verified ? 'confirmed content' : 'Verify you are human. PRIVATE WALL' : 'public article'
+            },
+            async close() { pages.delete(id) },
+          }
+          pages.set(id, p)
+          return p
+        },
+      }
+      return jsonRpcResult(await new AsyncFunction('browser', args.code)(browser))
+    },
+  })
+  const { ctx, registered } = fakeContext()
+  const hooks = {}, registries = []
+  const agent = { session: { id: 'test', header: {}, requestHeader: () => ({ config: { model: 'current', provider: 'route' } }),
+    requestContext: () => ({ provider: 'route' }) }, model: { current: () => ({ provider: 'route' }) }, inject: m => injected.push(m) }
+  ctx.tools = { include(registry) { registries.push(registry) } }
+  ctx.agents = { list: () => [] }
+  ctx.logger = { warn() {} }
+  ctx.on = (name, fn) => { (hooks[name] ??= []).push(fn) }
+  ctx.llm = { async *stream(options) {
+    const batch = JSON.parse(options.messages[0].content[0].text)
+    reviews.push({ ...batch, options })
+    if (response === 'timeout') await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }))
+    const decisions = batch.blocked.map(({ id }) => ({ id, decision: response, reason: 'test',
+      evidence: response === 'skip' ? [batch.evidence[0]?.id ?? 'missing'] : [] }))
+    yield { type: 'text-delta', index: 0, text: response === 'invalid' ? '{}' : JSON.stringify({ decisions }) }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  } }
+  ctx.userQuestions = { async ask({ questions }) {
+    cards.push(questions)
+    if (answer === 0) for (const p of pages.values()) {
+      p.verified = true
+      p.url = verifiedUrl(p.url)
+    }
+    return { answers: [{ id: questions[0].id, selected: answer === -1 ? [] : [questions[0].options[answer].label] }] }
+  } }
+  apply(ctx, Config({ endpoint: mcp.url, concurrency: 1, fetchFallbackHttp: false, takeoverCommand: '', reviewTimeoutMs: 1000 }))
+  for (const name of ['search', 'fetch']) {
+    ctx.web[name] = (...args) => registered[name][0][name](...args)
+    ctx.web[`${name}Ready`] = async () => true
+  }
+  mountTools(ctx, ToolConfig({}))
+  await Promise.all(hooks['agent/created'].map(fn => fn({ agent })))
+  const signal = new AbortController().signal
+  let serial = 0
+  async function call(name, args) {
+    const def = registries.map(r => r.get(name, agent)).find(Boolean)
+    assert.ok(def, name)
+    const exec = { name, agent, callId: `call${++serial}`, signal, arguments: args }
+    const result = await hooks['tools/execute'][0](exec, async () => {
+      try { return { isError: false, value: await def.execute(args, exec) } }
+      catch (error) { return { isError: true, error } }
+    })
+    hooks['tools/result'][0](exec, result)
+    return result
+  }
+  async function step(input) {
+    const messages = input ? [{ source: { kind: 'user' }, content: [{ type: 'text', text: input }] }] : []
+    const decision = await hooks['agent/pre-step'][0]({ agent, messages, signal }, async () => ({ kind: 'enter', messages, startsRequestSeries: true }))
+    assert.equal(decision.startsRequestSeries, true)
+    return decision.messages.at(-1)?.content[0].text
+  }
+  const fetch = url => call('web_fetch', { url })
+  const search = (...queries) => call('web_search', { queries })
+  const reset = () => hooks['agent/status'][0]({ agent, status: 'idle' })
+  try {
+    await step('Find the public guide. Optional: https://locked.test/secondary')
+    assert.ok((await fetch('https://open.test/')).value.body.content)
+    assert.equal(await step(), undefined)
+    assert.equal(reviews.length, 0)
+    assert.equal(pages.size, 0)
+    const [a, b] = await Promise.all([search('blocked', 'alternate'), fetch('https://locked.test/secondary?secret=hidden')])
+    assert.equal(a.value.sources.length, 1)
+    assert.match(a.value.content, /pending review/)
+    assert.equal(b.error.code, AUTH_REQUIRED_CODE)
+    assert.doesNotMatch(b.error.message, /hidden|takeover|已登录/)
+    assert.match(await step(), /skipped/)
+    assert.equal(reviews.length, 1)
+    assert.equal(reviews[0].blocked.length, 4)
+    assert.equal(reviews[0].options.model, 'current')
+    assert.equal(reviews[0].options.sessionId, agent.session.id)
+    assert.equal(reviews[0].evidence.length, 2)
+    assert.doesNotMatch(JSON.stringify(reviews[0]), /hidden|PRIVATE WALL/)
+    assert.equal(cards.length, 0)
+    assert.equal(pages.size, 0)
+    console.log('web_search + web_fetch: fallback and multi-query evidence, one review, zero questions')
+
+    await step('You must read https://locked.test/important. Optional: https://locked.test/secondary')
+    await fetch('https://locked.test/important')
+    assert.equal(pages.size, 1)
+    assert.match(await step('Please be brief'), /confirmed content/)
+    assert.equal(cards.length, 1)
+    assert.match(cards[0][0].question, /locked\.test/)
+    assert.equal(reads, 1)
+    assert.equal(pages.size, 0)
+    console.log('web_fetch: required source overrides skip, one question, resumed original page')
+    await step('必须使用 Google 搜索')
+    await search('alternate again')
+    assert.match(await step(), /resumed/)
+    assert.equal(cards.length, 2)
+    reset()
+    await step('必须使用 DuckDuckGo 搜索')
+    await fetch('https://open.test/')
+    await search('blocked')
+    assert.match(await step(), /duckduckgo\.com\) resumed/)
+    assert.equal(reviews.at(-1).blocked.length, 2)
+    assert.match(cards.at(-1)[0].question, /duckduckgo\.com/)
+    assert.doesNotMatch(cards.at(-1)[0].question, /google\.com/)
+    assert.equal(pages.size, 0)
+
+    reset()
+    await step('Find missing facts')
+    response = 'defer'
+    await search('blocked')
+    assert.match(await step(), /deferred/)
+    const count = opened.length
+    await search('blocked')
+    assert.equal(opened.length, count)
+    await hooks['agent/turn-stopping'][0]({ agent, signal })
+    assert.match(injected[0].content[0].text, /public information/)
+    assert.equal(reviews.at(-1).blocked[0].canDefer, false)
+    assert.equal(pages.size, 0)
+    response = 'handoff'
+    verifiedUrl = () => 'https://other.test/'
+    await fetch('https://locked.test/redirect')
+    const failed = await step()
+    assert.match(failed, /页面地址或搜索条件已改变/)
+    assert.doesNotMatch(failed, /confirmed content/)
+    assert.equal(pages.size, 1)
+    pages.clear()
+    verifiedUrl = url => url
+    await fetch('https://locked.test/denied')
+    assert.match(await step(), /HTTP 401/)
+    assert.equal(pages.size, 1)
+    pages.clear()
+
+    reset()
+    await step('Find reports')
+    const beforeCards = cards.length
+    const queries = ['alternate 1', 'alternate 2', 'alternate 3', 'alternate 中 文', 'alternate 5']
+    await search(...queries)
+    assert.equal(pages.size, 5)
+    verifiedUrl = url => url + (url.endsWith('5') ? '&sei=test' : '&sei=test&google_abuse=fixture')
+    const resumed = await step()
+    assert.equal(cards.length, beforeCards + 1)
+    assert.equal(resumed.match(/resumed\./g)?.length, 5)
+    assert.doesNotMatch(resumed, /google_abuse|sei=test/)
+    assert.equal(pages.size, 0)
+
+    verifiedUrl = url => url.replace('?', '?sei=test&').replace(/%20/g, '+').replace(/'/g, '%27')
+    await search("alternate reader's guide C++")
+    assert.match(await step(), /resumed\./)
+    assert.equal(pages.size, 0)
+    verifiedUrl = () => 'https://www.google.com/sorry/index?continue=fixture'
+    await search('alternate still blocked')
+    assert.match(await step(), /仍停留在验证地址/)
+    assert.equal(pages.size, 1)
+    pages.clear()
+    verifiedUrl = url => url + '&sei=test'
+    await fetch('https://locked.test/strict')
+    assert.match(await step(), /页面地址或搜索条件已改变/)
+    assert.equal(pages.size, 1)
+    pages.clear()
+    for (const changed of [url => url.replace('www.google.com', 'other.test'), url => url.replace('q=alternate', 'q=another'),
+      url => url + '&q=second', url => url + '&sei=test#other', url => url + '&tbm=isch',
+      url => url.replace('hl=en', 'hl=de'), url => url + '%invalid']) {
+      reset()
+      await step('Find reports')
+      verifiedUrl = changed
+      await search('alternate article')
+      assert.match(await step(), /页面地址或搜索条件已改变/)
+      assert.equal(pages.size, 1)
+      pages.clear()
+    }
+    verifiedUrl = url => url
+    console.log('web_search: five Google results resumed, unrelated changes and modified fetch URLs rejected')
+
+    for (const mode of ['skip', 'invalid', 'timeout']) {
+      reset()
+      await step('Find sole source')
+      response = mode
+      answer = -1
+      const before = reads
+      await fetch('https://locked.test/only')
+      assert.match(await step(), /skipped by user/)
+      assert.equal(reads, before)
+      assert.equal(pages.size, 0)
+    }
+    console.log('web review: bounded defer, terminal review, wrong tab, missing evidence, invalid response, timeout and skip passed')
+  } finally {
+    reset()
+    await mcp.close()
+  }
 }
 
 async function applyWithEndpoint(endpoint, overrides = {}) {
@@ -617,6 +848,7 @@ async function main() {
     }
   }
 
+  await testReview()
   console.log('web-browseros: all assertions passed')
 }
 
